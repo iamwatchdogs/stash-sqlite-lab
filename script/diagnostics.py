@@ -1787,7 +1787,7 @@ def build_artifact_manifest(results_dir: Path, manifest_path: Path) -> dict[str,
         "manifest_sha256": aggregate_file_hash(entries),
         "files": entries,
     }
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    manifest_path.write_bytes((json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
     return {
         "file": "diagnostics/manifest.json",
         "file_count": manifest["file_count"],
@@ -1798,7 +1798,7 @@ def build_artifact_manifest(results_dir: Path, manifest_path: Path) -> dict[str,
 
 def _write_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    path.write_bytes((json.dumps(data, indent=2) + "\n").encode("utf-8"))
 
 
 def _load_json(path: Path) -> dict[str, Any] | None:
@@ -1905,11 +1905,10 @@ def main(argv: list[str] | None = None) -> int:
         resolved_paths=resolved_debuggers,
     )
 
+    report["artifact_manifest"] = {"file": "diagnostics/manifest.json"}
     out_path = diag_dir / "after.json"
     _write_json(out_path, report)
-    manifest_summary = build_artifact_manifest(results_dir, diag_dir / "manifest.json")
-    report["artifact_manifest"] = manifest_summary
-    _write_json(out_path, report)
+    build_artifact_manifest(results_dir, diag_dir / "manifest.json")
     print(f"Wrote diagnostics to {sanitizer.sanitize_path(out_path)}")
     return 0
 

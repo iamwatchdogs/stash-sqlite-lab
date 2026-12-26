@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -348,6 +349,22 @@ class WorkflowBehaviorTests(unittest.TestCase):
                 out = ""
             return {"status": "ok", "returncode": 0, "stdout": out, "stderr": "", "duration_s": 0.02, "reason": None}
 
+        crlf_path = self.results / "windows-crlf.txt"
+        crlf_bytes = b"line1\r\nline2\r\n"
+        crlf_path.write_bytes(crlf_bytes)
+
+        events: list[tuple[str, str]] = []
+        real_write_json = diag._write_json
+        real_build_manifest = diag.build_artifact_manifest
+
+        def tracked_write_json(path: Path, data: dict[str, object]) -> None:
+            events.append(("write_json", path.name))
+            real_write_json(path, data)
+
+        def tracked_build_manifest(results_dir: Path, manifest_path: Path) -> dict[str, object]:
+            events.append(("build_manifest", manifest_path.name))
+            return real_build_manifest(results_dir, manifest_path)
+
         env = {
             "RESULTS_DIR": str(self.results),
             "CELL_PLATFORM_NAME": "linux-x64",
@@ -357,9 +374,22 @@ class WorkflowBehaviorTests(unittest.TestCase):
         }
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
             diag.shutil, "which", side_effect=fake_which
-        ), mock.patch.object(diag, "run_cmd", side_effect=fake_run_cmd):
+        ), mock.patch.object(diag, "run_cmd", side_effect=fake_run_cmd), mock.patch.object(
+            diag, "_write_json", side_effect=tracked_write_json
+        ), mock.patch.object(
+            diag, "build_artifact_manifest", side_effect=tracked_build_manifest
+        ):
             self.assertEqual(diag.main(["before"]), 0)
             self.assertEqual(diag.main(["after"]), 0)
+
+        self.assertEqual(
+            events,
+            [
+                ("write_json", "before.json"),
+                ("write_json", "after.json"),
+                ("build_manifest", "manifest.json"),
+            ],
+        )
 
         self.assertEqual(
             cargo_cmds,
@@ -399,15 +429,45 @@ class WorkflowBehaviorTests(unittest.TestCase):
         self.assertIn("<external-path>", meta_disk)
         self.assertNotIn("/outside/target", meta_disk)
 
-        manifest = json.loads(
-            (self.results / "diagnostics" / "manifest.json").read_text(encoding="utf-8")
-        )
-        manifest_paths = {e["path"] for e in manifest["files"]}
+        self.assertEqual(after["artifact_manifest"], {"file": "diagnostics/manifest.json"})
+        self.assertNotIn(b"\r\n", after_path.read_bytes())
+
+        manifest_path = self.results / "diagnostics" / "manifest.json"
+        manifest_bytes = manifest_path.read_bytes()
+        self.assertNotIn(b"\r\n", manifest_bytes)
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+        manifest_entries = {e["path"]: e for e in manifest["files"]}
+        manifest_paths = set(manifest_entries)
+        expected_files = {
+            p.relative_to(self.results).as_posix()
+            for p in self.results.rglob("*")
+            if p.is_file() and not p.is_symlink() and p != manifest_path
+        }
+        self.assertEqual(manifest_paths, expected_files)
         self.assertIn("diagnostics/before.json", manifest_paths)
         self.assertIn("diagnostics/after.json", manifest_paths)
         self.assertIn("diagnostics/cargo-metadata.json", manifest_paths)
         self.assertIn("diagnostics/cargo-tree.txt", manifest_paths)
+        self.assertIn("windows-crlf.txt", manifest_paths)
         self.assertNotIn("diagnostics/manifest.json", manifest_paths)
+        for rel_path, entry in manifest_entries.items():
+            raw_bytes = (self.results / rel_path).read_bytes()
+            self.assertEqual(entry["bytes"], len(raw_bytes), rel_path)
+            self.assertEqual(
+                entry["sha256"], hashlib.sha256(raw_bytes).hexdigest(), rel_path
+            )
+        self.assertEqual(manifest_entries["windows-crlf.txt"]["bytes"], len(crlf_bytes))
+        self.assertEqual(
+            manifest_entries["windows-crlf.txt"]["sha256"],
+            hashlib.sha256(crlf_bytes).hexdigest(),
+        )
+        self.assertEqual(manifest["file_count"], len(manifest["files"]))
+        self.assertEqual(
+            manifest["total_bytes"], sum(e["bytes"] for e in manifest["files"])
+        )
+        self.assertEqual(
+            manifest["manifest_sha256"], diag.aggregate_file_hash(manifest["files"])
+        )
 
     def test_debugger_probe_opt_in_timeout_and_minimal_env(self) -> None:
         captured_envs: list[dict[str, str] | None] = []
