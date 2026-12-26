@@ -3,19 +3,25 @@ use stash_sqlite_lab::{variants::Variant, *};
 use std::time::Instant;
 
 fn sample<T>(count: usize, mut work: impl FnMut() -> Result<T>) -> Result<Value> {
-    let mut us = Vec::new();
+    let mut raw_us = Vec::with_capacity(count);
     let start = Instant::now();
     for _ in 0..count {
         let t = Instant::now();
         std::hint::black_box(work()?);
-        us.push(t.elapsed().as_secs_f64() * 1e6);
+        raw_us.push(t.elapsed().as_secs_f64() * 1e6);
     }
     let elapsed = start.elapsed().as_secs_f64();
-    us.sort_by(f64::total_cmp);
-    let p = |pct: usize| us[(pct * count).div_ceil(100) - 1];
-    Ok(
-        json!({"n":count,"p50_us":p(50),"p95_us":p(95),"p99_us":p(99),"ops_s":f64::from(u32::try_from(count)?)/elapsed}),
-    )
+    let mut sorted = raw_us.clone();
+    sorted.sort_by(f64::total_cmp);
+    let p = |pct: usize| sorted[(pct * count).div_ceil(100) - 1];
+    Ok(json!({
+        "n": count,
+        "p50_us": p(50),
+        "p95_us": p(95),
+        "p99_us": p(99),
+        "ops_s": f64::from(u32::try_from(count)?) / elapsed,
+        "raw_us": raw_us,
+    }))
 }
 
 fn rss() -> Result<usize> {
@@ -213,6 +219,11 @@ fn profile(n: i64, reps: usize, variant: Variant) -> Result<Value> {
         variants::probe_deleted_ordinary_canary(&mut c, &path, variant, n + 1, probe_now + 10)?;
     out["rss_peak_after_probes"] = json!(rss()?);
     residue(dir.path())?;
+    drop(c);
+
+    // Run independent post-measurement diagnostics on a fresh synthetic DB so tracing
+    // cannot bias benchmark timings or inspect benchmark vault operations.
+    out["diagnostics"] = diagnostics::run_post_measurement(n, variant)?;
     Ok(out)
 }
 
@@ -230,4 +241,52 @@ fn main() -> Result<()> {
     let variant = Variant::parse(&variant_name)?;
     println!("{}", profile(n, reps, variant)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_preserves_metrics_and_records_ordered_raw_us() -> Result<()> {
+        let mut idx = 0usize;
+        let out = sample(5, || {
+            idx += 1;
+            std::thread::sleep(std::time::Duration::from_micros(50));
+            Ok(idx)
+        })?;
+        assert_eq!(out["n"], 5);
+        assert!(out["p50_us"].as_f64().is_some());
+        assert!(out["p95_us"].as_f64().is_some());
+        assert!(out["p99_us"].as_f64().is_some());
+        assert!(out["ops_s"].as_f64().is_some_and(|v| v > 0.0));
+        let raw = out["raw_us"]
+            .as_array()
+            .ok_or("raw_us missing or not array")?;
+        assert_eq!(raw.len(), 5);
+        let values: Vec<f64> = raw
+            .iter()
+            .map(|v| v.as_f64().ok_or("non-numeric raw_us"))
+            .collect::<std::result::Result<_, _>>()?;
+        assert!(values.iter().all(|v| v.is_finite() && *v >= 0.0));
+        let mut sorted = values.clone();
+        sorted.sort_by(f64::total_cmp);
+        assert_eq!(out["p50_us"].as_f64(), Some(sorted[2]));
+        assert_eq!(out["p95_us"].as_f64(), Some(sorted[4]));
+        assert_eq!(out["p99_us"].as_f64(), Some(sorted[4]));
+        Ok(())
+    }
+
+    #[test]
+    fn profile_includes_raw_us_and_post_measurement_diagnostics() -> Result<()> {
+        let out = profile(40, 5, Variant::Baseline)?;
+        assert_eq!(out["variant"], "baseline");
+        assert_eq!(out["list"]["raw_us"].as_array().map(Vec::len), Some(5));
+        assert_eq!(out["seed"]["raw_us"].as_array().map(Vec::len), Some(1));
+        assert_eq!(out["diagnostics"]["independent_post_measurement"], true);
+        assert_eq!(out["diagnostics"]["trace"]["expanded_sql_captured"], false);
+        assert_eq!(out["diagnostics"]["integrity_ok"], true);
+        assert_eq!(out["diagnostics"]["secret_residue_ok"], true);
+        Ok(())
+    }
 }

@@ -1,4 +1,4 @@
-use crate::{LIST, Result, search};
+use crate::{LIST, Result, SAVE_UPDATE, search};
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 use std::{
@@ -24,11 +24,10 @@ pub const LIST_SEEK_FIRST: &str =
 
 pub const LIST_SEEK_AFTER: &str = "SELECT id,title FROM items WHERE deleted IS NULL AND updated<=?1 AND (updated<?1 OR id>?2) ORDER BY updated DESC,id LIMIT 50";
 
-const CURSOR_AT_OFFSET: &str =
+pub const CURSOR_AT_OFFSET: &str =
     "SELECT updated,id FROM items WHERE deleted IS NULL ORDER BY updated DESC,id LIMIT 1 OFFSET ?1";
 
-const UPDATE_ITEM: &str =
-    "UPDATE items SET body=?1, updated=?2 WHERE id=?3 AND deleted IS NULL AND body<>?1";
+pub const OPEN_BODY: &str = "SELECT body FROM items WHERE id=?1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Variant {
@@ -424,10 +423,10 @@ pub fn list_plan(c: &Connection, variant: Variant, has_cursor: bool) -> Result<V
 
 pub fn open_body(c: &Connection, id: i64, variant: Variant) -> Result<String> {
     if variant == Variant::Prepared {
-        let mut stmt = c.prepare_cached("SELECT body FROM items WHERE id=?1")?;
+        let mut stmt = c.prepare_cached(OPEN_BODY)?;
         Ok(stmt.query_row([id], |r| r.get(0))?)
     } else {
-        Ok(c.query_one("SELECT body FROM items WHERE id=?1", [id], |r| r.get(0))?)
+        Ok(c.query_one(OPEN_BODY, [id], |r| r.get(0))?)
     }
 }
 
@@ -442,7 +441,7 @@ pub fn save_variant(
     let changed = if variant == Variant::Prepared {
         let tx = c.transaction()?;
         let changed = {
-            let mut stmt = tx.prepare_cached(UPDATE_ITEM)?;
+            let mut stmt = tx.prepare_cached(SAVE_UPDATE)?;
             stmt.execute(params![body, now, id])?
         };
         if changed > 0 {

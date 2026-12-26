@@ -1,4 +1,5 @@
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub mod diagnostics;
 pub mod search;
 pub mod stress;
 pub mod transfer;
@@ -11,6 +12,11 @@ pub const NOW: i64 = 1_800_000_000;
 pub const PAGE: i64 = 50;
 pub const LIST: &str =
     "SELECT id,title FROM items WHERE deleted IS NULL ORDER BY updated DESC,id LIMIT 50 OFFSET ?1";
+pub const SAVE_UPDATE: &str =
+    "UPDATE items SET body=?1, updated=?2 WHERE id=?3 AND deleted IS NULL AND body<>?1";
+pub const PURGE_SELECT_ITEMS: &str = "SELECT id FROM items WHERE deleted<=?";
+pub const PURGE_DELETE_ITEMS: &str = "DELETE FROM items WHERE deleted<=?";
+pub const PURGE_DELETE_SECRETS: &str = "DELETE FROM secrets WHERE deleted<=?";
 pub fn open(path: &Path) -> Result<Connection> {
     let mut c = Connection::open(path)?;
     if rusqlite::version_number() < 3051003 {
@@ -91,10 +97,7 @@ pub fn seed(c: &mut Connection, n: i64, v: &mut vault::Vault) -> Result<()> {
 }
 pub fn save(c: &mut Connection, id: i64, body: &str, now: i64) -> Result<usize> {
     let tx = c.transaction()?;
-    let changed = tx.execute(
-        "UPDATE items SET body=?1, updated=?2 WHERE id=?3 AND deleted IS NULL AND body<>?1",
-        params![body, now, id],
-    )?;
+    let changed = tx.execute(SAVE_UPDATE, params![body, now, id])?;
     if changed > 0 {
         search::index(&tx, id)?
     }
@@ -105,11 +108,11 @@ pub fn purge(c: &mut Connection, now: i64) -> Result<usize> {
     let tx = c.transaction()?;
     let cutoff = now - RETENTION;
     let ids = tx
-        .prepare("SELECT id FROM items WHERE deleted<=?")?
+        .prepare(PURGE_SELECT_ITEMS)?
         .query_map([cutoff], |r| r.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let count = tx.execute("DELETE FROM items WHERE deleted<=?", [cutoff])?
-        + tx.execute("DELETE FROM secrets WHERE deleted<=?", [cutoff])?;
+    let count =
+        tx.execute(PURGE_DELETE_ITEMS, [cutoff])? + tx.execute(PURGE_DELETE_SECRETS, [cutoff])?;
     for id in ids {
         search::index(&tx, id)?
     }
