@@ -5,9 +5,11 @@ Stdlib-only and cross-platform (Linux, macOS, Windows).
 - `before`: captures git identity, source checksums, and system snapshot only
   (never invokes cargo/rustc/rustup/debuggers so Cargo caches stay cold).
 - `after`: additionally captures toolchain versions, `rustc -vV`,
-  `cargo metadata/tree --locked --offline`, executable checksums, artifact
-  manifest, installed debugger versions, before/after deltas, and an optional
-  opt-in batch debugger smoke probe (`LAB_DEBUG_PROBE=1` or `--debug-probe`).
+  `cargo metadata --locked --format-version 1 --filter-platform <host>`,
+  `cargo tree --locked` (normal Cargo network allowed only post-measurement),
+  executable checksums, artifact manifest, installed debugger versions,
+  before/after deltas, and an optional opt-in batch debugger smoke probe
+  (`LAB_DEBUG_PROBE=1` or `--debug-probe`).
 """
 
 from __future__ import annotations
@@ -35,6 +37,9 @@ DEFAULT_CARGO_TIMEOUT = 60
 DEFAULT_PROBE_TIMEOUT = 30
 MAX_DIRTY_PATHS = 100
 MAX_MODULES = 64
+MAX_DEBUGGER_DIAG_LINES = 12
+MAX_DEBUGGER_DIAG_CHARS = 1024
+DEFAULT_DEBUGGER_CFG_TIMEOUT = 5
 PATH_METADATA_KEYS = frozenset(
     {
         "manifest_path",
@@ -66,19 +71,77 @@ _USER_WIN_RE = re.compile(r"[A-Za-z]:\\Users\\[^\\\s'\")]+", re.IGNORECASE)
 _ABS_PAREN_PATH_RE = re.compile(r"\((?:/|[A-Za-z]:\\)[^)\r\n]+\)")
 _FILE_URL_RE = re.compile(r"path\+file://[^\s#\"']+")
 _LLDB_IMAGE_RE = re.compile(r"^\[\s*\d+\]\s+(\S+)\s*$")
-_LLDB_EXIT_RE = re.compile(r"exited with status\s*=\s*(\d+)", re.IGNORECASE)
-_GDB_EXIT_NORMAL_RE = re.compile(r"exited normally", re.IGNORECASE)
-_GDB_EXIT_CODE_RE = re.compile(r"exited with code\s+(\d+)", re.IGNORECASE)
+_LLDB_EXIT_RE = re.compile(
+    r"\bexited with status\s*=\s*(-?\d+)(?:\s*\((0x[0-9a-fA-F]+)\))?",
+    re.IGNORECASE,
+)
+_GDB_EXIT_NORMAL_RE = re.compile(
+    r"(?:\binferior\b.*\bexited normally\b|\bprogram exited normally\b|\bprocess\b.*\bexited normally\b|\bexited normally\b)",
+    re.IGNORECASE,
+)
+_GDB_EXIT_CODE_RE = re.compile(
+    r"\bexited with code\s+(0[xX][0-9a-fA-F]+|[0-9]+)\b",
+    re.IGNORECASE,
+)
+_GDB_CONFIG_TARGET_RE = re.compile(r"--target=([A-Za-z0-9_.-]+)")
+_GDB_CONFIG_HOST_RE = re.compile(r"--host=([A-Za-z0-9_.-]+)")
 _CDB_LM_RE = re.compile(
     r"^[0-9a-fA-F`]+\s+[0-9a-fA-F`]+\s+([A-Za-z0-9._-]+)\s+\("
 )
-_CDB_EXIT_RE = re.compile(r"exit(?:ed with)?\s+code\s+(?:0x)?([0-9a-fA-F]+)", re.IGNORECASE)
+_CDB_MODLOAD_RE = re.compile(
+    r"^ModLoad:\s+[0-9a-fA-F`]+\s+[0-9a-fA-F`]+\s+(.+)$",
+    re.IGNORECASE,
+)
+_CDB_EXIT_EVENT_RE = re.compile(
+    r"\bexit process\b[^,\r\n]*,\s*code\s+(0n\d+|(?:0x)?[0-9a-fA-F]+)\b",
+    re.IGNORECASE,
+)
+_CDB_EXIT_RE = re.compile(
+    r"\bexit(?:ed with)?\s+code\s+(0n\d+|(?:0x)?[0-9a-fA-F]+)\b",
+    re.IGNORECASE,
+)
+_TRIPLE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _MODULE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
 _PERMISSION_HINT_RE = re.compile(
     r"(operation not permitted|permission denied|ptrace|debugserver|"
-    r"attach failed|process launch failed|access is denied|developer mode)",
+    r"attach failed|process launch failed|access is denied|developer mode|"
+    r"elevation required|cannot attach|not permitted)",
     re.IGNORECASE,
 )
+_PROBLEM_HINT_RE = re.compile(
+    r"(not in executable format|file format not recognized|wrong architecture|"
+    r"incompatible architecture|bad executable|invalid machine type|"
+    r"not a valid win32 application|error creating process|unable to create process|"
+    r"createprocess[^\r\n]*failed|waitforevent failed|dll not found|"
+    r"status_dll_not_found|program received signal|program terminated with signal|"
+    r"unknown target exception|second chance exception|first chance exception|"
+    r"access violation|don't know how to run|the program is not being run|"
+    r"no executable file specified|cannot open|failed to launch|win32 error)",
+    re.IGNORECASE,
+)
+_DIAG_PRIORITY_RE = re.compile(
+    r"(error|warning|failed|exception|signal|exit|denied|permitted|"
+    r"ptrace|debugserver|attach|launch|win32|architecture|format|"
+    r"not being run|dll|timeout|timed out)",
+    re.IGNORECASE,
+)
+_SECRET_AUTH_RE = re.compile(
+    r"(?i)\b(authorization\s*:\s*bearer|bearer)\s+[^\s'\"]+"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api[_-]?key|access[_-]?key|"
+    r"auth(?:orization)?|cookie|session[_-]?id|private[_-]?key)\s*([:=])\s*[^\s,;'\"]+"
+)
+_SECRET_PREFIX_RE = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,})\b"
+)
+_PID_INLINE_RE = re.compile(
+    r"\b(process|pid)\s+(\d+)\b",
+    re.IGNORECASE,
+)
+_ABS_UNIX_PATH_RE = re.compile(r"(?<![A-Za-z0-9_<])/(?:[A-Za-z0-9._-]+/){2,}[A-Za-z0-9._+-]+")
+_ABS_WIN_PATH_RE = re.compile(r"\b[A-Za-z]:\\(?:[^\\/\s'\")]+\\){1,}[^\\/\s'\")]+")
 
 
 def utc_now() -> str:
@@ -783,12 +846,128 @@ def _parse_rustc_verbose(text: str, sanitizer: PathSanitizer) -> dict[str, Any]:
     return {"fields": fields, "lines": lines}
 
 
+def _redact_secrets(text: str) -> str:
+    text = _SECRET_AUTH_RE.sub(r"\1 <redacted>", text)
+    text = _SECRET_KV_RE.sub(r"\1\2<redacted>", text)
+    text = _SECRET_PREFIX_RE.sub("<redacted>", text)
+    return text
+
+
+def _normalize_arch(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    low = raw.strip().lower()
+    if not low:
+        return None
+    head = low.split("-", 1)[0]
+    if head in ("arm64", "aarch64") or "arm64" in low or "aarch64" in low:
+        return "arm64"
+    if head in ("x86_64", "amd64", "x64") or "x86_64" in low or "amd64" in low:
+        return "x64"
+    if head in ("i386", "i486", "i586", "i686", "x86") or "i686" in low or "i386" in low:
+        return "x86"
+    return head
+
+
+def _is_file(path: str) -> bool:
+    try:
+        return Path(path).is_file()
+    except OSError:
+        return False
+
+
+def _windows_program_files_roots() -> list[Path]:
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for key in ("ProgramFiles(x86)", "ProgramFiles", "ProgramW6432"):
+        raw = os.environ.get(key)
+        if not raw:
+            continue
+        norm = raw.strip().rstrip("\\/")
+        if not norm:
+            continue
+        low = norm.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        roots.append(Path(norm))
+    return roots
+
+
+def _debugger_candidates(
+    tool: str,
+    family: str,
+    *,
+    host_arch: str | None = None,
+    rustc_host: str | None = None,
+) -> list[tuple[str, str]]:
+    """Return ordered (path, source_label) candidates for a debugger."""
+    candidates: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(path: str | None, source: str) -> None:
+        if not path:
+            return
+        norm = path.lower() if family == "windows" else path
+        if norm in seen:
+            return
+        seen.add(norm)
+        candidates.append((path, source))
+
+    if family == "windows":
+        norm_arch = _normalize_arch(rustc_host) or _normalize_arch(host_arch) or _normalize_arch(platform.machine())
+        if tool == "cdb":
+            if norm_arch == "arm64":
+                arch_dirs: tuple[str, ...] = ("arm64",)
+            elif norm_arch == "x64":
+                arch_dirs = ("x64",)
+            else:
+                arch_dirs = ("x64", "arm64")
+            for root in _windows_program_files_roots():
+                for arch_dir in arch_dirs:
+                    _add(
+                        str(root / "Windows Kits" / "10" / "Debuggers" / arch_dir / "cdb.exe"),
+                        f"windows-kits-{arch_dir}",
+                    )
+            _add(shutil.which("cdb"), "path")
+            return candidates
+        if tool == "lldb":
+            _add(shutil.which("lldb"), "path")
+            for root in _windows_program_files_roots():
+                _add(str(root / "LLVM" / "bin" / "lldb.exe"), "llvm-program-files")
+            return candidates
+
+    _add(shutil.which(tool), "path")
+    return candidates
+
+
+def _find_debugger_executable(
+    tool: str,
+    family: str,
+    *,
+    host_arch: str | None = None,
+    rustc_host: str | None = None,
+) -> tuple[str | None, str | None]:
+    for path, source in _debugger_candidates(
+        tool, family, host_arch=host_arch, rustc_host=rustc_host
+    ):
+        if source == "path" or _is_file(path):
+            return path, source
+    return None, None
+
+
 def _probe_version(
-    tool: str, args: list[str], sanitizer: PathSanitizer, *, stderr_ok: bool = False
+    tool: str,
+    args: list[str],
+    sanitizer: PathSanitizer,
+    *,
+    stderr_ok: bool = False,
+    executable: str | None = None,
+    not_found_reason: str = "not found on PATH",
 ) -> dict[str, Any]:
-    exe = shutil.which(tool)
+    exe = executable if executable is not None else shutil.which(tool)
     if not exe:
-        return {"available": False, "version": None, "reason": "not found on PATH"}
+        return {"available": False, "version": None, "reason": not_found_reason}
     res = run_cmd([exe, *args], sanitizer=sanitizer, timeout=10)
     raw = (res["stdout"] or "").strip()
     if not raw and stderr_ok:
@@ -867,9 +1046,18 @@ def collect_toolchains(sanitizer: PathSanitizer) -> dict[str, Any]:
 
 
 def collect_cargo_dependency_data(
-    repo_root: Path, diag_dir: Path, sanitizer: PathSanitizer
+    repo_root: Path,
+    diag_dir: Path,
+    sanitizer: PathSanitizer,
+    *,
+    rustc_host: str | None = None,
 ) -> dict[str, Any]:
-    """Capture locked, offline cargo metadata and tree. Call only in `after` phase."""
+    """Capture locked post-run cargo metadata and tree. Call only in `after` phase.
+
+    Normal Cargo network access is allowed here (no `--offline`) because this runs
+    strictly after benchmark measurements so CI can resolve locked metadata and
+    platform-filtered dependency graphs reliably.
+    """
     cargo_exe = shutil.which("cargo")
     if not cargo_exe:
         reason = "cargo not found on PATH"
@@ -878,9 +1066,20 @@ def collect_cargo_dependency_data(
             "tree": {"status": "unavailable", "reason": reason},
         }
 
-    # cargo metadata --locked --offline --format-version 1
+    limitations: list[str] = []
+    meta_cmd = [cargo_exe, "metadata", "--locked", "--format-version", "1"]
+    filter_platform: str | None = None
+    if rustc_host and _TRIPLE_TOKEN_RE.match(rustc_host.strip()):
+        filter_platform = rustc_host.strip()
+        meta_cmd.extend(["--filter-platform", filter_platform])
+    else:
+        limitations.append(
+            "rustc host triple unavailable; ran cargo metadata without --filter-platform"
+        )
+
+    # cargo metadata --locked --format-version 1 [--filter-platform <rustc-host>]
     meta_res = run_cmd(
-        [cargo_exe, "metadata", "--locked", "--offline", "--format-version", "1"],
+        meta_cmd,
         cwd=repo_root,
         timeout=DEFAULT_CARGO_TIMEOUT,
         sanitizer=sanitizer,
@@ -903,27 +1102,36 @@ def collect_cargo_dependency_data(
                 "sha256": sha256_file(out_path),
                 "package_count": len(packages) if isinstance(packages, list) else None,
                 "resolve_node_count": len(nodes) if isinstance(nodes, list) else None,
+                "filter_platform": filter_platform,
+                "offline": False,
                 "duration_s": meta_res["duration_s"],
                 "reason": None,
+                "limitations": limitations,
             }
         except (json.JSONDecodeError, OSError) as exc:
             meta_summary = {
                 "status": "error",
                 "file": None,
+                "filter_platform": filter_platform,
+                "offline": False,
                 "duration_s": meta_res["duration_s"],
                 "reason": sanitizer.sanitize_text(f"failed to process metadata: {exc}"),
+                "limitations": limitations,
             }
     else:
         meta_summary = {
             "status": meta_res["status"],
             "file": None,
+            "filter_platform": filter_platform,
+            "offline": False,
             "duration_s": meta_res["duration_s"],
-            "reason": meta_res["reason"],
+            "reason": sanitizer.sanitize_text(_redact_secrets(meta_res["reason"] or "")),
+            "limitations": limitations,
         }
 
-    # cargo tree --locked --offline
+    # cargo tree --locked
     tree_res = run_cmd(
-        [cargo_exe, "tree", "--locked", "--offline"],
+        [cargo_exe, "tree", "--locked"],
         cwd=repo_root,
         timeout=DEFAULT_CARGO_TIMEOUT,
         sanitizer=sanitizer,
@@ -942,6 +1150,7 @@ def collect_cargo_dependency_data(
                 "bytes": out_path.stat().st_size,
                 "sha256": sha256_file(out_path),
                 "line_count": len(clean_tree.splitlines()),
+                "offline": False,
                 "duration_s": tree_res["duration_s"],
                 "reason": None,
             }
@@ -949,6 +1158,7 @@ def collect_cargo_dependency_data(
             tree_summary = {
                 "status": "error",
                 "file": None,
+                "offline": False,
                 "duration_s": tree_res["duration_s"],
                 "reason": sanitizer.sanitize_text(f"failed to write tree: {exc}"),
             }
@@ -956,19 +1166,150 @@ def collect_cargo_dependency_data(
         tree_summary = {
             "status": tree_res["status"],
             "file": None,
+            "offline": False,
             "duration_s": tree_res["duration_s"],
-            "reason": tree_res["reason"],
+            "reason": sanitizer.sanitize_text(_redact_secrets(tree_res["reason"] or "")),
         }
 
     return {"metadata": meta_summary, "tree": tree_summary}
 
 
-def collect_debugger_versions(sanitizer: PathSanitizer) -> dict[str, Any]:
+def _check_gdb_target_compatibility(
+    executable: str,
+    version_text: str | None,
+    family: str,
+    *,
+    host_arch: str | None,
+    rustc_host: str | None,
+    sanitizer: PathSanitizer,
+) -> dict[str, Any]:
+    """Inspect gdb target/host architecture so we never force wrong-arch gdb on Windows ARM."""
+    norm_host = _normalize_arch(rustc_host) or _normalize_arch(host_arch) or _normalize_arch(platform.machine())
+    cfg_res = run_cmd(
+        [executable, "--configuration"],
+        timeout=DEFAULT_DEBUGGER_CFG_TIMEOUT,
+        sanitizer=sanitizer,
+    )
+    cfg_text = f"{cfg_res['stdout']}\n{cfg_res['stderr']}" if cfg_res["status"] == "ok" else ""
+    target_match = _GDB_CONFIG_TARGET_RE.search(cfg_text)
+    host_match = _GDB_CONFIG_HOST_RE.search(cfg_text)
+    target_triple = target_match.group(1) if target_match else None
+    host_triple = host_match.group(1) if host_match else None
+    target_arch = _normalize_arch(target_triple)
+
+    if target_arch is None:
+        hint_source = f"{executable} {version_text or ''}".lower()
+        if any(tok in hint_source for tok in ("mingw64", "x86_64", "amd64", "win64")):
+            target_arch = "x64"
+        elif any(tok in hint_source for tok in ("i686", "i386", "win32")):
+            target_arch = "x86"
+        elif any(tok in hint_source for tok in ("aarch64", "arm64", "clangarm64")):
+            target_arch = "arm64"
+
+    compatible: bool | None = True
+    note: str | None = None
+    if family == "windows" and norm_arch_is_arm64(norm_host):
+        if target_arch == "arm64":
+            compatible = True
+            note = "gdb reports arm64 target; MSVC PDB symbol support may still be limited"
+        elif target_arch is not None:
+            compatible = False
+            note = (
+                f"gdb target arch ({target_arch}) does not match Windows arm64 host; "
+                "refusing to force wrong-arch gdb"
+            )
+        else:
+            compatible = None
+            note = (
+                "gdb target arch could not be verified as arm64 on Windows ARM; "
+                "refusing to force potentially wrong-arch gdb"
+            )
+    elif norm_host and target_arch and target_arch != norm_host:
+        compatible = False
+        note = f"gdb target arch ({target_arch}) does not match host arch ({norm_host})"
+
     return {
-        "gdb": _probe_version("gdb", ["--version"], sanitizer),
-        "lldb": _probe_version("lldb", ["--version"], sanitizer),
-        "cdb": _probe_version("cdb", ["-version"], sanitizer, stderr_ok=True),
+        "target_triple": target_triple,
+        "host_triple": host_triple,
+        "target_arch": target_arch,
+        "arch_compatible": compatible,
+        "compatibility_note": note,
     }
+
+
+def norm_arch_is_arm64(norm_arch: str | None) -> bool:
+    return norm_arch == "arm64"
+
+
+def collect_debugger_versions(
+    sanitizer: PathSanitizer,
+    *,
+    family: str | None = None,
+    host_arch: str | None = None,
+    rustc_host: str | None = None,
+    resolved_paths: dict[str, tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    fam = detect_family(family)
+    norm_host = _normalize_arch(rustc_host) or _normalize_arch(host_arch) or _normalize_arch(platform.machine())
+    specs = (
+        ("gdb", ["--version"], False, "not found on PATH"),
+        (
+            "lldb",
+            ["--version"],
+            False,
+            "not found on PATH or standard LLVM install paths"
+            if fam == "windows"
+            else "not found on PATH",
+        ),
+        (
+            "cdb",
+            ["-version"],
+            True,
+            "not found on PATH or Windows Kits/10/Debuggers"
+            if fam == "windows"
+            else "not found on PATH",
+        ),
+    )
+    out: dict[str, Any] = {}
+    for tool, args, stderr_ok, missing_reason in specs:
+        if resolved_paths is not None and tool in resolved_paths:
+            exe, source = resolved_paths[tool]
+        else:
+            found_exe, found_source = _find_debugger_executable(
+                tool, fam, host_arch=host_arch, rustc_host=rustc_host
+            )
+            exe, source = found_exe, found_source
+
+        info = _probe_version(
+            tool,
+            args,
+            sanitizer,
+            stderr_ok=stderr_ok,
+            executable=exe,
+            not_found_reason=missing_reason,
+        )
+        info["source"] = source if exe else None
+        info["path"] = sanitizer.sanitize_path(exe) if exe else None
+        if tool == "gdb" and info.get("available") and exe:
+            info.update(
+                _check_gdb_target_compatibility(
+                    exe,
+                    info.get("version"),
+                    fam,
+                    host_arch=host_arch,
+                    rustc_host=rustc_host,
+                    sanitizer=sanitizer,
+                )
+            )
+        elif tool == "cdb" and info.get("available"):
+            if source == "windows-kits-arm64":
+                info["target_arch"] = "arm64"
+                info["arch_compatible"] = norm_arch_is_arm64(norm_host) if norm_host else True
+            elif source == "windows-kits-x64":
+                info["target_arch"] = "x64"
+                info["arch_compatible"] = (norm_host == "x64") if norm_host else True
+        out[tool] = info
+    return out
 
 
 def _clean_module_name(raw: str) -> str | None:
@@ -978,16 +1319,98 @@ def _clean_module_name(raw: str) -> str | None:
     return base
 
 
-def _parse_debugger_evidence(tool: str, stdout: str, stderr: str) -> dict[str, Any]:
-    """Extract only non-secret exit status and module basenames; discard all raw output."""
+def _parse_int_exit_code(raw: str, *, default_base: int) -> int | None:
+    token = raw.strip()
+    if not token:
+        return None
+    low = token.lower()
+    try:
+        if low.startswith("0x"):
+            return int(low, 16)
+        if low.startswith("0n"):
+            return int(low[2:], 10)
+        if default_base == 8:
+            if len(token) > 1 and token.startswith("0") and all(ch in "01234567" for ch in token):
+                return int(token, 8)
+            return int(token, 10)
+        return int(token, default_base)
+    except ValueError:
+        return None
+
+
+def _format_debugger_diagnostic(
+    stdout: str,
+    stderr: str,
+    sanitizer: PathSanitizer | None,
+) -> tuple[str | None, bool]:
+    """Return a bounded, sanitized, secret-redacted diagnostic snippet."""
+    raw_lines: list[str] = []
+    for chunk in (stderr, stdout):
+        if not chunk:
+            continue
+        for line in chunk.replace("\r\n", "\n").replace("\r", "\n").splitlines():
+            stripped = line.strip()
+            if stripped:
+                raw_lines.append(stripped)
+    if not raw_lines:
+        return None, False
+
+    truncated = len(raw_lines) > MAX_DEBUGGER_DIAG_LINES
+    if truncated:
+        priority = [ln for ln in raw_lines if _DIAG_PRIORITY_RE.search(ln)]
+        if priority:
+            selected = priority[:MAX_DEBUGGER_DIAG_LINES]
+        else:
+            half = MAX_DEBUGGER_DIAG_LINES // 2
+            selected = raw_lines[:half] + raw_lines[-(MAX_DEBUGGER_DIAG_LINES - half) :]
+    else:
+        selected = raw_lines
+
+    cleaned_lines: list[str] = []
+    for line in selected:
+        text = _redact_secrets(line)
+        if sanitizer is not None:
+            text = sanitizer.sanitize_text(text) or ""
+        else:
+            text = _USER_POSIX_RE.sub("/<user>", text)
+            text = _USER_WIN_RE.sub(r"<drive>\\Users\\<user>", text)
+        text = _PID_INLINE_RE.sub(r"\1 <pid>", text)
+        text = _ABS_WIN_PATH_RE.sub("<external-path>", text)
+        text = _ABS_UNIX_PATH_RE.sub("<external-path>", text)
+        if text:
+            cleaned_lines.append(text)
+
+    if not cleaned_lines:
+        return None, False
+
+    joined = "\n".join(cleaned_lines)
+    if len(joined) > MAX_DEBUGGER_DIAG_CHARS:
+        suffix = " ...[truncated]"
+        joined = joined[: MAX_DEBUGGER_DIAG_CHARS - len(suffix)].rstrip() + suffix
+        truncated = True
+    return joined, truncated
+
+
+def _parse_debugger_evidence(
+    tool: str,
+    stdout: str,
+    stderr: str,
+    *,
+    sanitizer: PathSanitizer | None = None,
+    include_diagnostics: bool = False,
+) -> dict[str, Any]:
+    """Extract non-secret exit status, module basenames, and bounded failure diagnostics."""
     combined = f"{stdout}\n{stderr}"
     exit_code: int | None = None
+    exit_evidence: str | None = None
     modules: set[str] = set()
 
     if tool == "lldb":
         match = _LLDB_EXIT_RE.search(combined)
         if match:
-            exit_code = int(match.group(1))
+            exit_code = _parse_int_exit_code(match.group(1), default_base=10)
+            if exit_code is not None:
+                exit_evidence = "lldb_exited_with_status"
         for line in stdout.splitlines():
             m_img = _LLDB_IMAGE_RE.match(line.strip())
             if m_img:
@@ -997,30 +1420,68 @@ def _parse_debugger_evidence(tool: str, stdout: str, stderr: str) -> dict[str, A
     elif tool == "gdb":
         if _GDB_EXIT_NORMAL_RE.search(combined):
             exit_code = 0
+            exit_evidence = "gdb_exited_normally"
         else:
             match = _GDB_EXIT_CODE_RE.search(combined)
             if match:
-                # GDB reports inferior exit codes in octal.
-                exit_code = int(match.group(1), 8)
+                # GDB emits hex with 0x prefix, octal with leading 0 (e.g. 012 -> 10),
+                # or plain decimal on some Win32/MinGW builds.
+                exit_code = _parse_int_exit_code(match.group(1), default_base=8)
+                if exit_code is not None:
+                    exit_evidence = "gdb_exited_with_code"
     elif tool == "cdb":
-        match = _CDB_EXIT_RE.search(combined)
+        match = _CDB_EXIT_EVENT_RE.search(combined)
         if match:
-            exit_code = int(match.group(1), 16)
+            exit_code = _parse_int_exit_code(match.group(1), default_base=16)
+            if exit_code is not None:
+                exit_evidence = "cdb_exit_event"
+        else:
+            match = _CDB_EXIT_RE.search(combined)
+            if match:
+                exit_code = _parse_int_exit_code(match.group(1), default_base=16)
+                if exit_code is not None:
+                    exit_evidence = "cdb_exited_with_code"
         for line in stdout.splitlines():
-            m_lm = _CDB_LM_RE.match(line.strip())
+            stripped = line.strip()
+            m_lm = _CDB_LM_RE.match(stripped)
             if m_lm:
                 name = _clean_module_name(m_lm.group(1))
+                if name:
+                    modules.add(name)
+                continue
+            m_mod = _CDB_MODLOAD_RE.match(stripped)
+            if m_mod:
+                name = _clean_module_name(m_mod.group(1))
                 if name:
                     modules.add(name)
 
     sorted_mods = sorted(modules)
     perm_match = _PERMISSION_HINT_RE.search(combined)
+    prob_match = _PROBLEM_HINT_RE.search(combined)
+    perm_hint = perm_match.group(1).lower() if perm_match else None
+    prob_hint = prob_match.group(1).lower() if prob_match else None
+
+    diag_text: str | None = None
+    diag_truncated = False
+    if (
+        include_diagnostics
+        or exit_code is None
+        or exit_code != 0
+        or perm_hint is not None
+        or prob_hint is not None
+    ):
+        diag_text, diag_truncated = _format_debugger_diagnostic(stdout, stderr, sanitizer)
+
     return {
         "target_exit_code": exit_code,
+        "exit_evidence": exit_evidence,
         "module_count": len(sorted_mods),
         "module_basenames": sorted_mods[:MAX_MODULES],
         "modules_truncated": len(sorted_mods) > MAX_MODULES,
-        "permission_hint": perm_match.group(1).lower() if perm_match else None,
+        "permission_hint": perm_hint,
+        "problem_hint": prob_hint,
+        "diagnostics_text": diag_text,
+        "diagnostics_truncated": diag_truncated,
     }
 
 
@@ -1057,7 +1518,7 @@ def _debugger_command(tool: str, binary: Path) -> list[str]:
             *DEFAULT_PROBE_ARGS,
         ]
     if tool == "cdb":
-        return [tool, "-c", "lm;g;q", str(binary), *DEFAULT_PROBE_ARGS]
+        return [tool, "-c", "lm;g;.lastevent;q", str(binary), *DEFAULT_PROBE_ARGS]
     raise ValueError(f"unsupported debugger: {tool}")
 
 
@@ -1077,8 +1538,11 @@ def run_debugger_smoke_probe(
     enabled: bool,
     sanitizer: PathSanitizer,
     timeout: int = DEFAULT_PROBE_TIMEOUT,
+    host_arch: str | None = None,
+    rustc_host: str | None = None,
+    resolved_paths: dict[str, tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Run an opt-in, post-measurement tiny batch run under an installed debugger."""
+    """Run an opt-in, post-measurement tiny batch run under a compatible debugger."""
     if not enabled:
         return {
             "status": "skipped",
@@ -1090,18 +1554,61 @@ def run_debugger_smoke_probe(
             "reason": "built stash-sqlite-lab executable not found",
         }
 
-    chosen = next(
-        (name for name in _preferred_debuggers(family) if (debuggers.get(name) or {}).get("available")),
-        None,
-    )
+    norm_host = _normalize_arch(rustc_host) or _normalize_arch(host_arch) or _normalize_arch(platform.machine())
+    skipped_debuggers: list[dict[str, str]] = []
+    limitations: list[str] = []
+    chosen: str | None = None
+
+    for name in _preferred_debuggers(family):
+        info = debuggers.get(name) or {}
+        if not info.get("available"):
+            continue
+        compat = info.get("arch_compatible")
+        if name == "gdb" and family == "windows" and norm_arch_is_arm64(norm_host):
+            if compat is not True:
+                note = info.get("compatibility_note") or (
+                    "gdb target arch could not be verified as arm64 on Windows ARM; "
+                    "refusing to force potentially wrong-arch gdb"
+                )
+                skipped_debuggers.append({"debugger": name, "reason": note})
+                limitations.append(note)
+                continue
+        if compat is False:
+            note = info.get("compatibility_note") or f"{name} architecture incompatible with host"
+            skipped_debuggers.append({"debugger": name, "reason": note})
+            limitations.append(note)
+            continue
+        chosen = name
+        break
+
     if not chosen:
+        if skipped_debuggers:
+            skipped_names = ", ".join(item["debugger"] for item in skipped_debuggers)
+            reason = f"no compatible debugger available; skipped {skipped_names}"
+        elif family == "windows":
+            reason = "no supported debugger (cdb/lldb/gdb) found on PATH or standard install paths"
+        else:
+            reason = "no supported debugger (gdb/lldb) found on PATH"
         return {
             "status": "unavailable",
-            "reason": "no supported debugger (gdb/lldb/cdb) found on PATH",
+            "reason": reason,
+            "target_exit_code": None,
+            "skipped_debuggers": skipped_debuggers,
+            "limitations": limitations,
         }
 
+    chosen_info = debuggers.get(chosen) or {}
+    if chosen_info.get("compatibility_note"):
+        limitations.append(str(chosen_info["compatibility_note"]))
+
     cmd = _debugger_command(chosen, lab_binary)
-    exe = shutil.which(chosen)
+    exe: str | None = None
+    if resolved_paths is not None and chosen in resolved_paths:
+        exe = resolved_paths[chosen][0]
+    else:
+        exe, _ = _find_debugger_executable(
+            chosen, family, host_arch=host_arch, rustc_host=rustc_host
+        )
     if exe:
         cmd[0] = exe
 
@@ -1112,36 +1619,64 @@ def run_debugger_smoke_probe(
         sanitizer=sanitizer,
     )
     if res["status"] == "timeout":
+        limitations.append(f"{chosen} probe exceeded {timeout}s timeout; no exit status assumed")
         return {
             "status": "unavailable",
             "debugger": chosen,
             "duration_s": res["duration_s"],
+            "target_exit_code": None,
             "reason": f"{chosen} probe timed out after {timeout}s (debugger attach may be restricted)",
+            "skipped_debuggers": skipped_debuggers,
+            "limitations": limitations,
         }
     if res["status"] == "unavailable":
         return {
             "status": "unavailable",
             "debugger": chosen,
             "duration_s": res["duration_s"],
+            "target_exit_code": None,
             "reason": res["reason"],
+            "skipped_debuggers": skipped_debuggers,
+            "limitations": limitations,
         }
 
-    evidence = _parse_debugger_evidence(chosen, res["stdout"], res["stderr"])
+    evidence = _parse_debugger_evidence(
+        chosen,
+        res["stdout"],
+        res["stderr"],
+        sanitizer=sanitizer,
+        include_diagnostics=(res["returncode"] != 0),
+    )
     perm_hint = evidence.pop("permission_hint")
-    if evidence["target_exit_code"] is None and (res["returncode"] != 0 or perm_hint):
-        reason = (
-            f"{chosen} launch restricted ({perm_hint})"
-            if perm_hint
-            else f"{chosen} exited with code {res['returncode']} without target exit status"
+    prob_hint = evidence.pop("problem_hint")
+    if evidence["target_exit_code"] is None:
+        limitations.append(
+            "target exit status could not be determined from debugger output; no exit code assumed"
         )
+        if perm_hint:
+            reason = f"{chosen} launch restricted ({perm_hint})"
+        elif prob_hint:
+            reason = f"{chosen} did not report target exit status ({prob_hint})"
+        elif res["returncode"] != 0:
+            reason = f"{chosen} exited with code {res['returncode']} without target exit status"
+        else:
+            reason = f"{chosen} exited with code 0 without reporting a target exit status"
         return {
             "status": "unavailable",
             "debugger": chosen,
             "debugger_returncode": res["returncode"],
             "duration_s": res["duration_s"],
+            "args": list(DEFAULT_PROBE_ARGS),
             "reason": reason,
+            "skipped_debuggers": skipped_debuggers,
+            "limitations": limitations,
             **evidence,
         }
+
+    if perm_hint:
+        limitations.append(f"debugger emitted permission hint: {perm_hint}")
+    if prob_hint:
+        limitations.append(f"debugger emitted problem hint: {prob_hint}")
 
     return {
         "status": "ok" if evidence["target_exit_code"] == 0 else "error",
@@ -1154,6 +1689,8 @@ def run_debugger_smoke_probe(
             if evidence["target_exit_code"] == 0
             else f"target exit code {evidence['target_exit_code']}"
         ),
+        "skipped_debuggers": skipped_debuggers,
+        "limitations": limitations,
         **evidence,
     }
 
@@ -1330,15 +1867,42 @@ def main(argv: list[str] | None = None) -> int:
     # `after` phase: safe to query toolchains, Cargo metadata/tree, debuggers, and manifest.
     before_doc = _load_json(diag_dir / "before.json")
     report["delta_vs_before"] = compute_system_delta(before_doc, report)
-    report["toolchains"] = collect_toolchains(sanitizer)
-    report["cargo"] = collect_cargo_dependency_data(repo_root, diag_dir, sanitizer)
-    debuggers = collect_debugger_versions(sanitizer)
+    toolchains = collect_toolchains(sanitizer)
+    report["toolchains"] = toolchains
+    rustc_host = ((toolchains.get("rustc_verbose") or {}).get("fields") or {}).get("host")
+    host_arch = report["run"].get("host_arch")
+    report["cargo"] = collect_cargo_dependency_data(
+        repo_root, diag_dir, sanitizer, rustc_host=rustc_host
+    )
+
+    resolved_debuggers: dict[str, tuple[str, str]] = {}
+    for tool in ("gdb", "lldb", "cdb"):
+        exe, source = _find_debugger_executable(
+            tool, family, host_arch=host_arch, rustc_host=rustc_host
+        )
+        if exe and source:
+            resolved_debuggers[tool] = (exe, source)
+
+    debuggers = collect_debugger_versions(
+        sanitizer,
+        family=family,
+        host_arch=host_arch,
+        rustc_host=rustc_host,
+        resolved_paths=resolved_debuggers,
+    )
     report["debuggers"] = debuggers
 
     probe_enabled = args.debug_probe or is_truthy(os.environ.get("LAB_DEBUG_PROBE"))
     lab_bin = _find_lab_binary(repo_root, family, sanitizer)
     report["debugger_probe"] = run_debugger_smoke_probe(
-        family, lab_bin, debuggers, enabled=probe_enabled, sanitizer=sanitizer
+        family,
+        lab_bin,
+        debuggers,
+        enabled=probe_enabled,
+        sanitizer=sanitizer,
+        host_arch=host_arch,
+        rustc_host=rustc_host,
+        resolved_paths=resolved_debuggers,
     )
 
     out_path = diag_dir / "after.json"
