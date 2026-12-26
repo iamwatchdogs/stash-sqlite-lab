@@ -1,0 +1,55 @@
+name: stash-sqlite-lab-llvm
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Platform cell to run (or all)
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - windows-x64
+          - windows-arm64
+          - linux-x64
+          - linux-arm64
+          - macos-arm64
+          - macos-intel
+      macos_arm_runner:
+        description: Runner label for macos-arm64
+        required: false
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-15
+          - macos-26
+  workflow_call:
+    inputs:
+      platform:
+        description: Platform cell to run (all, windows-x64, windows-arm64, linux-x64, linux-arm64, macos-arm64, or macos-intel)
+        required: false
+        type: string
+        default: all
+      macos_arm_runner:
+        description: Runner label for macos-arm64 (macos-latest, macos-15, or macos-26)
+        required: false
+        type: string
+        default: macos-latest
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stash-sqlite-lab-llvm-${{ github.ref }}-${{ inputs.platform || 'all' }}-${{ inputs.macos_arm_runner || 'macos-latest' }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  run:
+    name: Cell
+    uses: ./.github/workflows/cell.yml
+    with:
+      method: default
+      platform: ${{ inputs.platform || 'all' }}
+      macos_arm_runner: ${{ inputs.macos_arm_runner || 'macos-latest' }}

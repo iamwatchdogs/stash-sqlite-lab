@@ -1,0 +1,237 @@
+name: stash-sqlite-lab-cell
+
+on:
+  workflow_call:
+    inputs:
+      method:
+        description: Build backend method (default or forge)
+        required: true
+        type: string
+      platform:
+        description: Platform cell to run (all, windows-x64, windows-arm64, linux-x64, linux-arm64, macos-arm64, or macos-intel)
+        required: false
+        type: string
+        default: all
+      macos_arm_runner:
+        description: Runner label for macos-arm64 (macos-latest, macos-15, or macos-26)
+        required: false
+        type: string
+        default: macos-latest
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  FORGE_VERSION: "v0.2.4"
+  FORGE_EXPERIMENTAL_WINDOWS: "1"
+  FORGE_NO_LLVM_FALLBACK: "1"
+  CARGO_TERM_COLOR: "never"
+  CARGO_NET_RETRY: "3"
+  RUST_BACKTRACE: "full"
+  PYTHONUNBUFFERED: "1"
+  PYTHONUTF8: "1"
+  PYTHONFAULTHANDLER: "1"
+
+jobs:
+  matrix:
+    name: Select platforms
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      platforms: ${{ steps.select.outputs.platforms }}
+    steps:
+      - name: Resolve platform matrix
+        id: select
+        shell: bash
+        env:
+          METHOD: ${{ inputs.method }}
+          PLATFORM: ${{ inputs.platform }}
+          MACOS_ARM_RUNNER: ${{ inputs.macos_arm_runner }}
+        run: |
+          set -euo pipefail
+
+          case "$METHOD" in
+            default|forge) ;;
+            *)
+              echo "error: invalid method '$METHOD' (expected 'default' or 'forge')" >&2
+              exit 1
+              ;;
+          esac
+
+          case "$MACOS_ARM_RUNNER" in
+            macos-latest|macos-15|macos-26) ;;
+            *)
+              echo "error: invalid macos_arm_runner '$MACOS_ARM_RUNNER' (expected 'macos-latest', 'macos-15', or 'macos-26')" >&2
+              exit 1
+              ;;
+          esac
+
+          case "$PLATFORM" in
+            all)
+              platforms="[{\"name\":\"windows-x64\",\"os\":\"windows-latest\",\"family\":\"windows\",\"arch\":\"x86_64\"},{\"name\":\"windows-arm64\",\"os\":\"windows-11-arm\",\"family\":\"windows\",\"arch\":\"arm64\"},{\"name\":\"linux-x64\",\"os\":\"ubuntu-latest\",\"family\":\"linux\",\"arch\":\"x86_64\"},{\"name\":\"linux-arm64\",\"os\":\"ubuntu-24.04-arm\",\"family\":\"linux\",\"arch\":\"arm64\"},{\"name\":\"macos-arm64\",\"os\":\"${MACOS_ARM_RUNNER}\",\"family\":\"macos\",\"arch\":\"arm64\"},{\"name\":\"macos-intel\",\"os\":\"macos-26-intel\",\"family\":\"macos\",\"arch\":\"x86_64\"}]"
+              ;;
+            windows-x64)
+              platforms='[{"name":"windows-x64","os":"windows-latest","family":"windows","arch":"x86_64"}]'
+              ;;
+            windows-arm64)
+              platforms='[{"name":"windows-arm64","os":"windows-11-arm","family":"windows","arch":"arm64"}]'
+              ;;
+            linux-x64)
+              platforms='[{"name":"linux-x64","os":"ubuntu-latest","family":"linux","arch":"x86_64"}]'
+              ;;
+            linux-arm64)
+              platforms='[{"name":"linux-arm64","os":"ubuntu-24.04-arm","family":"linux","arch":"arm64"}]'
+              ;;
+            macos-arm64)
+              platforms="[{\"name\":\"macos-arm64\",\"os\":\"${MACOS_ARM_RUNNER}\",\"family\":\"macos\",\"arch\":\"arm64\"}]"
+              ;;
+            macos-intel)
+              platforms='[{"name":"macos-intel","os":"macos-26-intel","family":"macos","arch":"x86_64"}]'
+              ;;
+            *)
+              echo "error: invalid platform '$PLATFORM'" >&2
+              exit 1
+              ;;
+          esac
+
+          echo "platforms=${platforms}" >> "$GITHUB_OUTPUT"
+          echo "Selected method=${METHOD} platforms=${platforms}"
+
+  script-tests:
+    name: Script unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run script unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s script
+
+  cell:
+    name: ${{ matrix.platform.name }} (${{ inputs.method }})
+    needs: matrix
+    runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.matrix.outputs.platforms) }}
+    env:
+      CELL_PLATFORM_NAME: ${{ matrix.platform.name }}
+      CELL_RUNNER_OS: ${{ matrix.platform.os }}
+      CELL_FAMILY: ${{ matrix.platform.family }}
+      CELL_EXPECTED_ARCH: ${{ matrix.platform.arch }}
+      CELL_METHOD: ${{ inputs.method }}
+      GH_RUN_ID: ${{ github.run_id }}
+      GH_RUN_ATTEMPT: ${{ github.run_attempt }}
+      GH_SHA: ${{ github.sha }}
+      GH_JOB: ${{ github.job }}
+
+    steps:
+      - name: Checkout repository
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Locate Python 3 and prepare results directory
+        id: python
+        shell: bash
+        env:
+          RESULTS_DIR: ${{ runner.temp }}/lab-results
+        run: |
+          set -euo pipefail
+          mkdir -p "$RESULTS_DIR"
+
+          exe=""
+          for cand in python3 python; do
+            if command -v "$cand" >/dev/null 2>&1; then
+              if "$cand" -c "import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)" >/dev/null 2>&1; then
+                exe="$(command -v "$cand")"
+                break
+              fi
+            fi
+          done
+
+          if [ -z "$exe" ] && command -v py >/dev/null 2>&1; then
+            if py -3 -c "import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)" >/dev/null 2>&1; then
+              exe="$(py -3 -c "import sys; print(sys.executable)")"
+              if command -v cygpath >/dev/null 2>&1; then
+                exe="$(cygpath -u "$exe")"
+              fi
+            fi
+          fi
+
+          if [ -z "$exe" ]; then
+            echo "error: Python 3 interpreter not found on PATH" >&2
+            exit 1
+          fi
+
+          "$exe" -c "import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)"
+          echo "exe=${exe}" >> "$GITHUB_OUTPUT"
+          echo "Using Python interpreter: ${exe} ($("$exe" --version 2>&1))"
+
+      - name: Collect pre-run diagnostics
+        shell: bash
+        env:
+          RESULTS_DIR: ${{ runner.temp }}/lab-results
+          PYTHON_BIN: ${{ steps.python.outputs.exe }}
+        run: |
+          set -euo pipefail
+          "$PYTHON_BIN" -u script/diagnostics.py before
+
+      - name: Collect runner hardware specs
+        if: always() && steps.checkout.outcome == 'success' && steps.python.outcome == 'success'
+        shell: bash
+        env:
+          RESULTS_DIR: ${{ runner.temp }}/lab-results
+          PYTHON_BIN: ${{ steps.python.outputs.exe }}
+        run: |
+          set -euo pipefail
+          "$PYTHON_BIN" -u script/hardware.py
+
+      - name: Run lab matrix cell
+        shell: bash
+        env:
+          RESULTS_DIR: ${{ runner.temp }}/lab-results
+          PYTHON_BIN: ${{ steps.python.outputs.exe }}
+        run: |
+          set -euo pipefail
+          "$PYTHON_BIN" -u script/profiler.py
+
+      - name: Paired Forge vs default comparison
+        if: ${{ success() && inputs.method == 'forge' }}
+        shell: bash
+        env:
+          RESULTS_DIR: ${{ runner.temp }}/lab-results
+          PYTHON_BIN: ${{ steps.python.outputs.exe }}
+        run: |
+          set -euo pipefail
+          "$PYTHON_BIN" -u script/paired.py
+
+      - name: Collect post-run diagnostics
+        if: always() && steps.checkout.outcome == 'success' && steps.python.outcome == 'success'
+        shell: bash
+        env:
+          RESULTS_DIR: ${{ runner.temp }}/lab-results
+          PYTHON_BIN: ${{ steps.python.outputs.exe }}
+          LAB_DEBUG_PROBE: "1"
+        run: |
+          set -euo pipefail
+          "$PYTHON_BIN" -u script/diagnostics.py after
+
+      - name: Upload lab artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lab-${{ matrix.platform.name }}-${{ inputs.method }}
+          path: ${{ runner.temp }}/lab-results
+          if-no-files-found: warn
+          retention-days: 30
