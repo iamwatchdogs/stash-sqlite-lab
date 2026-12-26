@@ -1,6 +1,8 @@
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub mod search;
+pub mod stress;
 pub mod transfer;
+pub mod variants;
 pub mod vault;
 use rusqlite::{Connection, params};
 use std::{path::Path, time::Duration};
