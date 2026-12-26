@@ -1,0 +1,977 @@
+name: stash-sqlite-lab
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "README.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  FORGE_VERSION: "v0.2.4"
+  FORGE_EXPERIMENTAL_WINDOWS: "1"
+  FORGE_NO_LLVM_FALLBACK: "1"
+  CARGO_TERM_COLOR: "never"
+
+jobs:
+  lab:
+    name: ${{ matrix.platform.name }} (${{ matrix.method }})
+    runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: windows-x64
+            os: windows-latest
+            family: windows
+            arch: x86_64
+          - name: windows-arm64
+            os: windows-11-arm
+            family: windows
+            arch: arm64
+          - name: linux-x64
+            os: ubuntu-latest
+            family: linux
+            arch: x86_64
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            family: linux
+            arch: arm64
+          - name: macos-arm64
+            os: macos-latest
+            family: macos
+            arch: arm64
+          - name: macos-intel
+            os: macos-26-intel
+            family: macos
+            arch: x86_64
+        method:
+          - default
+          - forge
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Run lab matrix cell
+        shell: bash
+        env:
+          CELL_PLATFORM_NAME: ${{ matrix.platform.name }}
+          CELL_RUNNER_OS: ${{ matrix.platform.os }}
+          CELL_FAMILY: ${{ matrix.platform.family }}
+          CELL_EXPECTED_ARCH: ${{ matrix.platform.arch }}
+          CELL_METHOD: ${{ matrix.method }}
+          RESULTS_DIR: ${{ runner.temp }}/lab-results
+        run: |
+          set -euo pipefail
+
+          PY=""
+          for cand in python3 python; do
+            if command -v "$cand" >/dev/null 2>&1; then
+              if "$cand" -c "import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)" >/dev/null 2>&1; then
+                PY="$cand"
+                break
+              fi
+            fi
+          done
+          if [ -z "$PY" ]; then
+            echo "error: Python 3 interpreter not found on PATH" >&2
+            exit 1
+          fi
+
+          echo "Using Python interpreter: $PY ($("$PY" --version 2>&1))"
+
+          "$PY" - <<'PYEOF'
+          import json
+          import os
+          import platform
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import time
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          TOOLCHAIN = os.environ.get("RUSTUP_TOOLCHAIN", "1.100.1")
+          FORGE_VERSION = os.environ.get("FORGE_VERSION", "v0.2.4")
+          PLATFORM_NAME = os.environ["CELL_PLATFORM_NAME"]
+          RUNNER_OS_LABEL = os.environ["CELL_RUNNER_OS"]
+          FAMILY = os.environ["CELL_FAMILY"]
+          EXPECTED_ARCH = os.environ["CELL_EXPECTED_ARCH"]
+          METHOD = os.environ["CELL_METHOD"]
+          RESULTS_DIR = Path(os.environ["RESULTS_DIR"])
+          LOGS_DIR = RESULTS_DIR / "logs"
+          RUNNER_TEMP = Path(os.environ.get("RUNNER_TEMP", str(RESULTS_DIR.parent)))
+          REPO_ROOT = Path.cwd()
+          EXE_EXT = ".exe" if FAMILY == "windows" or os.name == "nt" else ""
+
+          VARIANTS_10K = [
+              "baseline",
+              "covering",
+              "seek",
+              "prepared",
+              "mapped",
+              "metadata",
+              "normal",
+              "checkpoint",
+              "rollback",
+              "secure",
+              "prefix",
+              "bounded",
+              "incremental",
+          ]
+          EXTRA_BASELINES = [0, 1000, 50000]
+          DEFAULT_REPS = 30
+          STRESS_ITERS = 100
+
+          TEST_RESULT_RE = re.compile(
+              r"test result:\s+(ok|FAILED)\.\s+"
+              r"(\d+)\s+passed;\s+"
+              r"(\d+)\s+failed;\s+"
+              r"(\d+)\s+ignored;\s+"
+              r"(\d+)\s+measured;\s+"
+              r"(\d+)\s+filtered out"
+          )
+
+
+          def normalize_arch(raw: str) -> str:
+              val = (raw or "").strip().lower()
+              if val in ("amd64", "x86_64", "x64"):
+                  return "x86_64"
+              if val in ("arm64", "aarch64"):
+                  return "arm64"
+              return val
+
+
+          def safe_name(name: str) -> str:
+              return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "cmd"
+
+
+          def fmt_num(val, digits: int = 3) -> str:
+              if isinstance(val, (int, float)):
+                  return f"{val:.{digits}f}"
+              return "-"
+
+
+          def fmt_bytes(val) -> str:
+              if isinstance(val, int):
+                  return f"{val:,}"
+              return "-"
+
+
+          def run_cmd(
+              label: str,
+              cmd,
+              *,
+              cwd: Path = REPO_ROOT,
+              env: dict | None = None,
+              timeout: int = 600,
+              shell: bool = False,
+          ) -> dict:
+              LOGS_DIR.mkdir(parents=True, exist_ok=True)
+              slug = safe_name(label)
+              out_path = LOGS_DIR / f"{slug}.stdout.log"
+              err_path = LOGS_DIR / f"{slug}.stderr.log"
+              run_env = os.environ.copy() if env is None else env.copy()
+              display_cmd = cmd if isinstance(cmd, str) else " ".join(str(x) for x in cmd)
+              print(f"\n==> [{label}] {display_cmd} (cwd={cwd})", flush=True)
+
+              t0 = time.perf_counter()
+              stdout = ""
+              stderr = ""
+              returncode = None
+              timed_out = False
+              spawn_error = None
+
+              try:
+                  proc = subprocess.run(
+                      cmd,
+                      cwd=str(cwd),
+                      env=run_env,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.PIPE,
+                      text=True,
+                      encoding="utf-8",
+                      errors="replace",
+                      timeout=timeout,
+                      shell=shell,
+                  )
+                  stdout = proc.stdout or ""
+                  stderr = proc.stderr or ""
+                  returncode = proc.returncode
+              except subprocess.TimeoutExpired as exc:
+                  timed_out = True
+                  returncode = -1
+                  stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                  stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+                  stderr += f"\n[lab] command timed out after {timeout}s\n"
+              except Exception as exc:
+                  returncode = -1
+                  spawn_error = f"{type(exc).__name__}: {exc}"
+                  stderr = f"[lab] failed to launch command: {spawn_error}\n"
+
+              duration_s = round(time.perf_counter() - t0, 6)
+              out_path.write_text(stdout, encoding="utf-8", errors="replace")
+              err_path.write_text(stderr, encoding="utf-8", errors="replace")
+
+              status_str = "OK" if returncode == 0 else ("TIMEOUT" if timed_out else f"FAIL({returncode})")
+              print(f"<== [{label}] {status_str} in {duration_s:.3f}s", flush=True)
+              if returncode != 0:
+                  tail = "\n".join((stderr or stdout).splitlines()[-25:])
+                  if tail:
+                      print(f"--- [{label}] failure tail ---\n{tail}\n---", flush=True)
+
+              return {
+                  "label": label,
+                  "cmd": display_cmd,
+                  "cwd": str(cwd),
+                  "returncode": returncode,
+                  "duration_s": duration_s,
+                  "timed_out": timed_out,
+                  "spawn_error": spawn_error,
+                  "stdout": stdout,
+                  "stderr": stderr,
+                  "stdout_log": str(out_path.relative_to(RESULTS_DIR)),
+                  "stderr_log": str(err_path.relative_to(RESULTS_DIR)),
+              }
+
+
+          def command_record(res: dict) -> dict:
+              return {k: v for k, v in res.items() if k not in ("stdout", "stderr")}
+
+
+          def detect_host_arch(commands: list) -> dict:
+              py_machine = platform.machine()
+              env_arch = os.environ.get("PROCESSOR_ARCHITECTURE", "")
+              env_wow64 = os.environ.get("PROCESSOR_ARCHITEW6432", "")
+              uname_m = ""
+              hw_arm64 = ""
+              proc_translated = ""
+
+              if FAMILY != "windows":
+                  r_uname = run_cmd("host_uname_m", ["uname", "-m"], timeout=30)
+                  commands.append(command_record(r_uname))
+                  if r_uname["returncode"] == 0:
+                      uname_m = r_uname["stdout"].strip()
+
+              if FAMILY == "macos":
+                  r_arm = run_cmd("host_sysctl_arm64", ["sysctl", "-n", "hw.optional.arm64"], timeout=30)
+                  commands.append(command_record(r_arm))
+                  if r_arm["returncode"] == 0:
+                      hw_arm64 = r_arm["stdout"].strip()
+                  r_tr = run_cmd("host_sysctl_translated", ["sysctl", "-n", "sysctl.proc_translated"], timeout=30)
+                  commands.append(command_record(r_tr))
+                  if r_tr["returncode"] == 0:
+                      proc_translated = r_tr["stdout"].strip()
+
+              if FAMILY == "windows":
+                  raw_primary = env_wow64 or env_arch or py_machine
+              else:
+                  raw_primary = uname_m or py_machine
+
+              normalized = normalize_arch(raw_primary)
+              emulation_mismatch = False
+              if FAMILY == "windows" and env_wow64 and normalize_arch(env_wow64) != normalize_arch(env_arch):
+                  emulation_mismatch = True
+              if FAMILY == "macos" and proc_translated == "1":
+                  emulation_mismatch = True
+              if FAMILY == "macos" and EXPECTED_ARCH == "x86_64" and hw_arm64 == "1":
+                  emulation_mismatch = True
+
+              return {
+                  "expected_arch": EXPECTED_ARCH,
+                  "observed_raw": raw_primary,
+                  "observed_arch": normalized,
+                  "platform_machine": py_machine,
+                  "uname_m": uname_m,
+                  "processor_architecture": env_arch,
+                  "processor_architew6432": env_wow64,
+                  "macos_hw_optional_arm64": hw_arm64,
+                  "macos_proc_translated": proc_translated,
+                  "emulation_mismatch": emulation_mismatch,
+                  "arch_match": (normalized == EXPECTED_ARCH) and not emulation_mismatch,
+                  "platform": platform.platform(),
+                  "cpu_count": os.cpu_count(),
+              }
+
+
+          def binary_size(path: Path) -> int | None:
+              try:
+                  return path.stat().st_size if path.is_file() else None
+              except OSError:
+                  return None
+
+
+          def parse_test_outcomes(stdout: str, stderr: str) -> dict:
+              combined = f"{stdout}\n{stderr}"
+              suites = []
+              totals = {"passed": 0, "failed": 0, "ignored": 0, "measured": 0, "filtered_out": 0}
+              all_ok = True
+              for m in TEST_RESULT_RE.finditer(combined):
+                  status, passed, failed, ignored, measured, filtered = m.groups()
+                  if status != "ok":
+                      all_ok = False
+                  entry = {
+                      "status": status,
+                      "passed": int(passed),
+                      "failed": int(failed),
+                      "ignored": int(ignored),
+                      "measured": int(measured),
+                      "filtered_out": int(filtered),
+                  }
+                  suites.append(entry)
+                  for key in totals:
+                      totals[key] += entry[key]
+              return {
+                  "suite_count": len(suites),
+                  "all_suites_ok": all_ok if suites else None,
+                  "totals": totals,
+                  "suites": suites,
+              }
+
+
+          def prepend_path(env: dict, directory: Path) -> dict:
+              updated = env.copy()
+              dir_str = str(directory)
+              parts = [p for p in updated.get("PATH", "").split(os.pathsep) if p and p != dir_str]
+              updated["PATH"] = os.pathsep.join([dir_str] + parts)
+              return updated
+
+
+          def setup_rustup(base_env: dict, commands: list, failures: list) -> dict:
+              cargo_bin = Path.home() / ".cargo" / "bin"
+              env = prepend_path(base_env, cargo_bin) if cargo_bin.is_dir() else base_env.copy()
+              env["RUSTUP_TOOLCHAIN"] = TOOLCHAIN
+
+              rustup_exe = shutil.which("rustup", path=env.get("PATH"))
+              info = {
+                  "toolchain": TOOLCHAIN,
+                  "rustup_path": rustup_exe,
+                  "install_ok": False,
+                  "rustup_version": None,
+                  "rustc_version": None,
+                  "cargo_version": None,
+                  "rustc_host": None,
+              }
+              if not rustup_exe:
+                  msg = "rustup not found on PATH"
+                  failures.append(msg)
+                  info["error"] = msg
+                  return {"env": env, "info": info}
+
+              r_inst = run_cmd(
+                  "rustup_install",
+                  [rustup_exe, "toolchain", "install", TOOLCHAIN, "--profile", "minimal", "--no-self-update"],
+                  env=env,
+                  timeout=600,
+              )
+              commands.append(command_record(r_inst))
+              info["install_ok"] = r_inst["returncode"] == 0
+              if r_inst["returncode"] != 0:
+                  failures.append(f"rustup toolchain install {TOOLCHAIN} failed (rc={r_inst['returncode']})")
+
+              r_rv = run_cmd("rustup_version", [rustup_exe, "--version"], env=env, timeout=30)
+              commands.append(command_record(r_rv))
+              if r_rv["returncode"] == 0:
+                  info["rustup_version"] = r_rv["stdout"].strip()
+
+              rustc_exe = shutil.which("rustc", path=env.get("PATH")) or "rustc"
+              r_cv = run_cmd("rustc_vv", [rustc_exe, "-vV"], env=env, timeout=30)
+              commands.append(command_record(r_cv))
+              if r_cv["returncode"] == 0:
+                  lines = [ln.strip() for ln in r_cv["stdout"].splitlines() if ln.strip()]
+                  info["rustc_version"] = lines[0] if lines else None
+                  for ln in lines:
+                      if ln.startswith("host:"):
+                          info["rustc_host"] = ln.split(":", 1)[1].strip()
+              else:
+                  failures.append(f"rustc -vV failed (rc={r_cv['returncode']})")
+
+              cargo_exe = shutil.which("cargo", path=env.get("PATH")) or "cargo"
+              r_cg = run_cmd("cargo_version", [cargo_exe, "--version"], env=env, timeout=30)
+              commands.append(command_record(r_cg))
+              if r_cg["returncode"] == 0:
+                  info["cargo_version"] = r_cg["stdout"].strip()
+              else:
+                  failures.append(f"cargo --version failed (rc={r_cg['returncode']})")
+
+              return {"env": env, "info": info}
+
+
+          def install_forge(base_env: dict, commands: list, failures: list) -> dict:
+              env = base_env.copy()
+              env["FORGE_VERSION"] = FORGE_VERSION
+              env["FORGE_EXPERIMENTAL_WINDOWS"] = "1"
+              env["FORGE_NO_LLVM_FALLBACK"] = "1"
+              forge_home = Path(env.get("FORGE_HOME") or str(Path.home() / ".forge"))
+              forge_bin = forge_home / "bin"
+
+              state = {
+                  "requested_version": FORGE_VERSION,
+                  "forge_home": str(forge_home),
+                  "forge_bin": str(forge_bin),
+                  "status": "not_started",
+                  "installer_mode": None,
+                  "installer_ok": False,
+                  "source_build_attempted": False,
+                  "source_build_ok": False,
+                  "forge_path": None,
+                  "forge_in_home_bin": False,
+                  "version": None,
+                  "version_ok": False,
+                  "doctor_ok": False,
+                  "error": None,
+              }
+
+              if FAMILY == "windows":
+                  state["installer_mode"] = "official_ps1"
+                  pwsh_exe = shutil.which("pwsh", path=env.get("PATH")) or shutil.which("powershell", path=env.get("PATH"))
+                  if not pwsh_exe:
+                      msg = "Neither pwsh nor powershell found to run install.ps1"
+                      state["status"] = "installer_failed"
+                      state["error"] = msg
+                      failures.append(msg)
+                      return {"env": env, "state": state, "available": False}
+                  ps_cmd = (
+                      "$ErrorActionPreference = 'Stop'; "
+                      "$ProgressPreference = 'SilentlyContinue'; "
+                      "irm https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1 | iex"
+                  )
+                  r_inst = run_cmd(
+                      "forge_install_windows",
+                      [pwsh_exe, "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                      env=env,
+                      timeout=600,
+                  )
+              else:
+                  state["installer_mode"] = "official_sh"
+                  sh_cmd = (
+                      "set -euo pipefail; "
+                      "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh"
+                  )
+                  r_inst = run_cmd(
+                      "forge_install_unix",
+                      ["bash", "-c", sh_cmd],
+                      env=env,
+                      timeout=600,
+                  )
+
+              commands.append(command_record(r_inst))
+              state["installer_returncode"] = r_inst["returncode"]
+              state["installer_ok"] = r_inst["returncode"] == 0
+
+              if not state["installer_ok"]:
+                  err_summary = (r_inst["stderr"] or r_inst["stdout"]).strip().splitlines()
+                  err_tail = err_summary[-1] if err_summary else f"exit code {r_inst['returncode']}"
+                  if PLATFORM_NAME == "windows-arm64":
+                      state["status"] = "unsupported_windows_arm64"
+                      state["error"] = err_tail
+                      failures.append(f"Forge v0.2.4 unsupported on windows-11-arm: {err_tail}")
+                      return {"env": env, "state": state, "available": False}
+
+                  if PLATFORM_NAME == "macos-intel":
+                      state["status"] = "installer_rejected_attempting_source_build"
+                      state["installer_error"] = err_tail
+                      state["source_build_attempted"] = True
+
+                      forge_src = RUNNER_TEMP / f"forge-{FORGE_VERSION}"
+                      if forge_src.exists():
+                          shutil.rmtree(forge_src)
+
+                      r_clone = run_cmd(
+                          "forge_source_clone",
+                          [
+                              "git",
+                              "clone",
+                              "--depth",
+                              "1",
+                              "--branch",
+                              FORGE_VERSION,
+                              "https://github.com/0xtlt/forge.git",
+                              str(forge_src),
+                          ],
+                          cwd=RUNNER_TEMP,
+                          env=env,
+                          timeout=600,
+                      )
+                      commands.append(command_record(r_clone))
+
+                      r_comp = run_cmd(
+                          "forge_source_rustup_components",
+                          [
+                              "rustup",
+                              "component",
+                              "add",
+                              "rustc-dev",
+                              "rust-src",
+                              "llvm-tools",
+                              "--toolchain",
+                              TOOLCHAIN,
+                          ],
+                          cwd=RUNNER_TEMP,
+                          env=env,
+                          timeout=600,
+                      )
+                      commands.append(command_record(r_comp))
+
+                      build_ok = False
+                      setup_ok = False
+                      if r_clone["returncode"] == 0 and r_comp["returncode"] == 0:
+                          src_env = env.copy()
+                          src_env["RUSTC_BOOTSTRAP"] = "1"
+                          r_src_build = run_cmd(
+                              "forge_source_build",
+                              [
+                                  "cargo",
+                                  f"+{TOOLCHAIN}",
+                                  "build",
+                                  "--release",
+                                  "-p",
+                                  "rustc_codegen_forge",
+                                  "-p",
+                                  "forge-tool",
+                              ],
+                              cwd=forge_src,
+                              env=src_env,
+                              timeout=1800,
+                          )
+                          commands.append(command_record(r_src_build))
+                          build_ok = r_src_build["returncode"] == 0
+
+                          if build_ok:
+                              forge_built_bin = forge_src / "target" / "release" / "forge"
+                              dylib_path = forge_src / "target" / "release" / "librustc_codegen_forge.dylib"
+                              r_src_setup = run_cmd(
+                                  "forge_source_setup",
+                                  [
+                                      str(forge_built_bin),
+                                      "setup",
+                                      "--backend",
+                                      str(dylib_path),
+                                  ],
+                                  cwd=forge_src,
+                                  env=src_env,
+                                  timeout=300,
+                              )
+                              commands.append(command_record(r_src_setup))
+                              setup_ok = r_src_setup["returncode"] == 0
+
+                      state["source_build_ok"] = build_ok and setup_ok
+                      if not state["source_build_ok"]:
+                          state["status"] = "source_build_failed"
+                          msg = f"Forge Intel macOS installer rejected ({err_tail}) and source build/setup failed"
+                          state["error"] = msg
+                          failures.append(msg)
+                          return {"env": env, "state": state, "available": False}
+                      state["status"] = "installed_from_source"
+                  else:
+                      state["status"] = "installer_failed"
+                      state["error"] = err_tail
+                      failures.append(f"Forge installer failed on {PLATFORM_NAME}: {err_tail}")
+                      return {"env": env, "state": state, "available": False}
+              else:
+                  state["status"] = "installed_official"
+
+              # Always put ~/.forge/bin strictly first on PATH before lookup/verification.
+              env = prepend_path(env, forge_bin)
+              resolved = shutil.which("forge", path=env.get("PATH"))
+              state["forge_path"] = resolved
+              if resolved:
+                  try:
+                      state["forge_in_home_bin"] = Path(resolved).resolve().parent == forge_bin.resolve()
+                  except OSError:
+                      state["forge_in_home_bin"] = False
+
+              if not resolved:
+                  msg = f"forge binary not found on PATH after install (expected in {forge_bin})"
+                  state["status"] = "forge_missing_after_install"
+                  state["error"] = msg
+                  failures.append(msg)
+                  return {"env": env, "state": state, "available": False}
+
+              if not state["forge_in_home_bin"]:
+                  failures.append(f"Resolved forge ({resolved}) is not under {forge_bin}")
+
+              r_ver = run_cmd("forge_version", [resolved, "--version"], env=env, timeout=60)
+              commands.append(command_record(r_ver))
+              state["version_ok"] = r_ver["returncode"] == 0
+              if r_ver["returncode"] == 0:
+                  state["version"] = r_ver["stdout"].strip()
+              else:
+                  failures.append(f"forge --version failed (rc={r_ver['returncode']})")
+
+              r_doc = run_cmd("forge_doctor", [resolved, "doctor"], env=env, timeout=120)
+              commands.append(command_record(r_doc))
+              state["doctor_ok"] = r_doc["returncode"] == 0
+              if r_doc["returncode"] != 0:
+                  failures.append(f"forge doctor failed (rc={r_doc['returncode']})")
+
+              return {"env": env, "state": state, "available": True}
+
+
+          def write_step_summary(summary: dict) -> None:
+              summary_path_str = os.environ.get("GITHUB_STEP_SUMMARY")
+              if not summary_path_str:
+                  return
+              summary_path = Path(summary_path_str)
+              lines = []
+              status_label = summary["status"].upper()
+              lines.append(f"## {PLATFORM_NAME} / `{METHOD}` — {status_label}")
+              lines.append("")
+              host = summary.get("host", {})
+              rust = summary.get("rust", {})
+              lines.append("### Environment")
+              lines.append("")
+              lines.append("| Field | Value |")
+              lines.append("|---|---|")
+              lines.append(f"| Runner | `{RUNNER_OS_LABEL}` |")
+              lines.append(
+                  f"| Host arch | `{host.get('observed_arch', '-')}` "
+                  f"(expected `{host.get('expected_arch', '-')}`, match=`{host.get('arch_match')}`) |"
+              )
+              lines.append(f"| Rust | `{rust.get('rustc_version', '-')}` (host `{rust.get('rustc_host', '-')}`) |")
+              lines.append(f"| Cargo | `{rust.get('cargo_version', '-')}` |")
+              if summary.get("forge"):
+                  fg = summary["forge"]
+                  lines.append(f"| Forge status | `{fg.get('status')}` |")
+                  lines.append(f"| Forge version | `{fg.get('version') or '-'}` |")
+                  lines.append(f"| Forge doctor ok | `{fg.get('doctor_ok')}` |")
+                  if fg.get("error"):
+                      lines.append(f"| Forge error | {fg['error'].replace('|', '/')} |")
+              lines.append("")
+
+              build = summary.get("build", {})
+              cache_rb = summary.get("cache_rebuild", {})
+              tests = summary.get("tests", {})
+              lines.append("### Build, Size & Tests")
+              lines.append("")
+              lines.append("| Metric | Value |")
+              lines.append("|---|---|")
+              lines.append(f"| Initial build (`{build.get('tool', '-')}`) | `{build.get('status', '-')}` ({fmt_num(build.get('duration_s'))} s) |")
+              bins = build.get("binaries", {})
+              lines.append(f"| `stash-sqlite-lab` bytes | `{fmt_bytes(bins.get('stash-sqlite-lab'))}` |")
+              lines.append(f"| `stress` bytes | `{fmt_bytes(bins.get('stress'))}` |")
+              lines.append(f"| Cache rebuild (2nd target) | `{cache_rb.get('status', '-')}` ({fmt_num(cache_rb.get('duration_s'))} s) |")
+              totals = (tests.get("outcomes") or {}).get("totals") or {}
+              lines.append(
+                  f"| Release tests | `{tests.get('status', '-')}` ({fmt_num(tests.get('duration_s'))} s, "
+                  f"passed={totals.get('passed', '-')}, failed={totals.get('failed', '-')}, "
+                  f"ignored={totals.get('ignored', '-')}) |"
+              )
+              lines.append("")
+
+              benches = summary.get("benchmarks", [])
+              if benches:
+                  lines.append("### Benchmarks")
+                  lines.append("")
+                  lines.append("| n | reps | variant | status | wall s | RSS start | RSS end | list plan | search plan |")
+                  lines.append("|---:|---:|---|---|---:|---:|---:|---|---|")
+                  for b in benches:
+                      parsed = b.get("result") or {}
+                      lp = "; ".join(parsed.get("list_plan", [])) if isinstance(parsed.get("list_plan"), list) else "-"
+                      sp = "; ".join(parsed.get("search_plan", [])) if isinstance(parsed.get("search_plan"), list) else "-"
+                      lp = lp.replace("|", "/")
+                      sp = sp.replace("|", "/")
+                      lines.append(
+                          f"| {b['n']} | {b['reps']} | `{b['variant']}` | `{b['status']}` | "
+                          f"{fmt_num(b.get('duration_s'))} | {fmt_bytes(parsed.get('rss_start'))} | "
+                          f"{fmt_bytes(parsed.get('rss_end'))} | {lp} | {sp} |"
+                      )
+                  lines.append("")
+
+              stress = summary.get("stress", {})
+              if stress:
+                  lines.append("### Stress")
+                  lines.append("")
+                  lines.append(f"- Status: `{stress.get('status', '-')}` ({fmt_num(stress.get('duration_s'))} s)")
+                  if stress.get("result") is not None:
+                      lines.append("")
+                      lines.append("```json")
+                      lines.append(json.dumps(stress["result"], indent=2))
+                      lines.append("```")
+                  lines.append("")
+
+              if summary.get("failures"):
+                  lines.append("### Failures")
+                  lines.append("")
+                  for item in summary["failures"]:
+                      lines.append(f"- {item}")
+                  lines.append("")
+
+              with summary_path.open("a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines) + "\n")
+
+
+          def main() -> int:
+              RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+              LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+              commands: list = []
+              failures: list = []
+              summary = {
+                  "schema_version": 1,
+                  "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                  "platform": PLATFORM_NAME,
+                  "runner_os": RUNNER_OS_LABEL,
+                  "family": FAMILY,
+                  "method": METHOD,
+                  "status": "failed",
+                  "host": {},
+                  "rust": {},
+                  "forge": None,
+                  "build": {"status": "skipped"},
+                  "tests": {"status": "skipped"},
+                  "cache_rebuild": {"status": "skipped"},
+                  "benchmarks": [],
+                  "stress": {"status": "skipped"},
+                  "failures": failures,
+                  "commands": commands,
+              }
+
+              try:
+                  host = detect_host_arch(commands)
+                  summary["host"] = host
+                  if not host["arch_match"]:
+                      failures.append(
+                          f"Host arch mismatch: expected {EXPECTED_ARCH}, observed {host['observed_arch']} "
+                          f"(raw={host['observed_raw']}, emulation_mismatch={host['emulation_mismatch']})"
+                      )
+
+                  rust_res = setup_rustup(os.environ, commands, failures)
+                  work_env = rust_res["env"]
+                  summary["rust"] = rust_res["info"]
+
+                  tool_name = "cargo"
+                  tool_exe = shutil.which("cargo", path=work_env.get("PATH")) or "cargo"
+                  tool_available = rust_res["info"]["install_ok"]
+
+                  if METHOD == "forge":
+                      forge_res = install_forge(work_env, commands, failures)
+                      summary["forge"] = forge_res["state"]
+                      work_env = forge_res["env"]
+                      tool_name = "forge"
+                      tool_exe = forge_res["state"]["forge_path"] or "forge"
+                      tool_available = forge_res["available"]
+
+                  if tool_available:
+                      # 1. Initial release build
+                      r_build = run_cmd(
+                          f"{tool_name}_build_release",
+                          [tool_exe, "build", "--release", "--locked"],
+                          env=work_env,
+                          timeout=1200,
+                      )
+                      commands.append(command_record(r_build))
+                      lab_bin = REPO_ROOT / "target" / "release" / f"stash-sqlite-lab{EXE_EXT}"
+                      stress_bin = REPO_ROOT / "target" / "release" / f"stress{EXE_EXT}"
+                      lab_bytes = binary_size(lab_bin)
+                      stress_bytes = binary_size(stress_bin)
+                      build_ok = r_build["returncode"] == 0
+                      summary["build"] = {
+                          "tool": tool_name,
+                          "status": "ok" if build_ok else "failed",
+                          "returncode": r_build["returncode"],
+                          "duration_s": r_build["duration_s"],
+                          "binaries": {
+                              "stash-sqlite-lab": lab_bytes,
+                              "stress": stress_bytes,
+                          },
+                      }
+                      if not build_ok:
+                          failures.append(f"{tool_name} build --release --locked failed (rc={r_build['returncode']})")
+                      else:
+                          if lab_bytes is None:
+                              failures.append(f"Expected binary missing after build: {lab_bin}")
+                          if stress_bytes is None:
+                              failures.append(f"Expected binary missing after build: {stress_bin}")
+
+                      # 2. Release tests with the same method
+                      r_test = run_cmd(
+                          f"{tool_name}_test_release",
+                          [tool_exe, "test", "--release", "--locked"],
+                          env=work_env,
+                          timeout=900,
+                      )
+                      commands.append(command_record(r_test))
+                      test_outcomes = parse_test_outcomes(r_test["stdout"], r_test["stderr"])
+                      test_ok = r_test["returncode"] == 0
+                      summary["tests"] = {
+                          "tool": tool_name,
+                          "status": "ok" if test_ok else "failed",
+                          "returncode": r_test["returncode"],
+                          "duration_s": r_test["duration_s"],
+                          "outcomes": test_outcomes,
+                      }
+                      if not test_ok:
+                          failures.append(f"{tool_name} test --release --locked failed (rc={r_test['returncode']})")
+
+                      # 3. Cache rebuild to a second target directory
+                      second_target = RUNNER_TEMP / f"target-cache-{PLATFORM_NAME}-{METHOD}"
+                      if second_target.exists():
+                          shutil.rmtree(second_target)
+                      cache_env = work_env.copy()
+                      cache_env["CARGO_TARGET_DIR"] = str(second_target)
+                      r_cache = run_cmd(
+                          f"{tool_name}_cache_rebuild",
+                          [tool_exe, "build", "--release", "--locked"],
+                          env=cache_env,
+                          timeout=1200,
+                      )
+                      commands.append(command_record(r_cache))
+                      cache_ok = r_cache["returncode"] == 0
+                      cache_lab_bytes = binary_size(second_target / "release" / f"stash-sqlite-lab{EXE_EXT}")
+                      cache_stress_bytes = binary_size(second_target / "release" / f"stress{EXE_EXT}")
+                      speedup = None
+                      if build_ok and cache_ok and r_cache["duration_s"] > 0:
+                          speedup = round(r_build["duration_s"] / r_cache["duration_s"], 3)
+                      summary["cache_rebuild"] = {
+                          "tool": tool_name,
+                          "target_dir": str(second_target),
+                          "status": "ok" if cache_ok else "failed",
+                          "returncode": r_cache["returncode"],
+                          "duration_s": r_cache["duration_s"],
+                          "speedup_vs_initial": speedup,
+                          "binaries": {
+                              "stash-sqlite-lab": cache_lab_bytes,
+                              "stress": cache_stress_bytes,
+                          },
+                      }
+                      if not cache_ok:
+                          failures.append(f"{tool_name} cache rebuild failed (rc={r_cache['returncode']})")
+
+                      # 4. Benchmarks
+                      if build_ok and lab_bytes is not None:
+                          bench_plan = [(10000, DEFAULT_REPS, v) for v in VARIANTS_10K] + [
+                              (n, DEFAULT_REPS, "baseline") for n in EXTRA_BASELINES
+                          ]
+                          for n, reps, variant in bench_plan:
+                              label = f"bench_{variant}_{n}_{reps}"
+                              r_b = run_cmd(
+                                  label,
+                                  [str(lab_bin), str(n), str(reps), variant],
+                                  env=work_env,
+                                  timeout=600,
+                              )
+                              commands.append(command_record(r_b))
+                              parsed = None
+                              parse_error = None
+                              if r_b["returncode"] == 0:
+                                  try:
+                                      parsed = json.loads(r_b["stdout"].strip())
+                                  except json.JSONDecodeError as exc:
+                                      parse_error = f"invalid JSON: {exc}"
+                              b_ok = r_b["returncode"] == 0 and parse_error is None
+                              entry = {
+                                  "n": n,
+                                  "reps": reps,
+                                  "variant": variant,
+                                  "status": "ok" if b_ok else "failed",
+                                  "returncode": r_b["returncode"],
+                                  "duration_s": r_b["duration_s"],
+                                  "parse_error": parse_error,
+                                  "result": parsed,
+                                  "stdout_log": r_b["stdout_log"],
+                                  "stderr_log": r_b["stderr_log"],
+                              }
+                              summary["benchmarks"].append(entry)
+                              if not b_ok:
+                                  reason = parse_error or f"rc={r_b['returncode']}"
+                                  failures.append(f"benchmark {variant} ({n}, {reps}) failed: {reason}")
+                      else:
+                          summary["benchmarks"].append({
+                              "n": None,
+                              "reps": None,
+                              "variant": "ALL",
+                              "status": "skipped",
+                              "reason": "stash-sqlite-lab binary unavailable",
+                          })
+
+                      # 5. Stress test (JSON)
+                      if build_ok and stress_bin.is_file():
+                          r_s = run_cmd(
+                              f"stress_{STRESS_ITERS}",
+                              [str(stress_bin), str(STRESS_ITERS)],
+                              env=work_env,
+                              timeout=600,
+                          )
+                          commands.append(command_record(r_s))
+                          s_parsed = None
+                          s_parse_error = None
+                          if r_s["returncode"] == 0:
+                              try:
+                                  s_parsed = json.loads(r_s["stdout"].strip())
+                              except json.JSONDecodeError as exc:
+                                  s_parse_error = f"invalid JSON: {exc}"
+                          s_ok = r_s["returncode"] == 0 and s_parse_error is None
+                          summary["stress"] = {
+                              "iters": STRESS_ITERS,
+                              "status": "ok" if s_ok else "failed",
+                              "returncode": r_s["returncode"],
+                              "duration_s": r_s["duration_s"],
+                              "parse_error": s_parse_error,
+                              "result": s_parsed,
+                              "stdout_log": r_s["stdout_log"],
+                              "stderr_log": r_s["stderr_log"],
+                          }
+                          if not s_ok:
+                              reason = s_parse_error or f"rc={r_s['returncode']}"
+                              failures.append(f"stress {STRESS_ITERS} failed: {reason}")
+                      else:
+                          summary["stress"] = {
+                              "iters": STRESS_ITERS,
+                              "status": "skipped",
+                              "reason": "stress binary unavailable",
+                          }
+                  else:
+                      reason = f"{tool_name} unavailable"
+                      summary["build"] = {"tool": tool_name, "status": "skipped", "reason": reason}
+                      summary["tests"] = {"tool": tool_name, "status": "skipped", "reason": reason}
+                      summary["cache_rebuild"] = {"tool": tool_name, "status": "skipped", "reason": reason}
+                      summary["stress"] = {"iters": STRESS_ITERS, "status": "skipped", "reason": reason}
+
+                  summary["status"] = "ok" if not failures else "failed"
+              except Exception as exc:
+                  msg = f"Unhandled lab runner error: {type(exc).__name__}: {exc}"
+                  failures.append(msg)
+                  summary["status"] = "failed"
+                  print(msg, file=sys.stderr, flush=True)
+              finally:
+                  summary_file = RESULTS_DIR / "summary.json"
+                  summary_file.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+                  try:
+                      write_step_summary(summary)
+                  except Exception as exc:
+                      print(f"[lab] failed to write GITHUB_STEP_SUMMARY: {exc}", file=sys.stderr, flush=True)
+
+              if failures:
+                  print("\n=== LAB CELL FAILURES ===", file=sys.stderr, flush=True)
+                  for item in failures:
+                      print(f"- {item}", file=sys.stderr, flush=True)
+                  return 1
+              return 0
+
+
+          raise SystemExit(main())
+          PYEOF
+
+      - name: Upload lab artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lab-${{ matrix.platform.name }}-${{ matrix.method }}
+          path: ${{ runner.temp }}/lab-results
+          if-no-files-found: warn
+          retention-days: 30
