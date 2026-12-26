@@ -51,6 +51,8 @@ jobs:
         run: |
           set -euo pipefail
 
+          AUDITED_FORGE_VERSION="v0.2.4"
+
           case "$METHOD" in
             default|forge) ;;
             *)
@@ -67,27 +69,49 @@ jobs:
               ;;
           esac
 
+          # Audited Forge v0.2.4 manifest lacks x86_64-apple-darwin and aarch64-pc-windows-msvc.
+          # Route those Forge cells to ubuntu-latest for skip evidence only; require manual review
+          # before enabling or skipping any other FORGE_VERSION.
+          skip_win_arm="false"
+          win_arm_os="windows-11-arm"
+          skip_mac_intel="false"
+          mac_intel_os="macos-26-intel"
+          if [ "$METHOD" = "forge" ]; then
+            case "$PLATFORM" in
+              all|windows-arm64|macos-intel)
+                if [ "${FORGE_VERSION:-}" != "$AUDITED_FORGE_VERSION" ]; then
+                  echo "::error::FORGE_VERSION '${FORGE_VERSION:-}' has not been manually reviewed for forge macos-intel/windows-arm64 (audited gate is ${AUDITED_FORGE_VERSION}). Review the official release manifest before updating the gate." >&2
+                  exit 1
+                fi
+                skip_win_arm="true"
+                win_arm_os="ubuntu-latest"
+                skip_mac_intel="true"
+                mac_intel_os="ubuntu-latest"
+                ;;
+            esac
+          fi
+
           case "$PLATFORM" in
             all)
-              platforms="[{\"name\":\"windows-x64\",\"os\":\"windows-latest\",\"family\":\"windows\",\"arch\":\"x86_64\"},{\"name\":\"windows-arm64\",\"os\":\"windows-11-arm\",\"family\":\"windows\",\"arch\":\"arm64\"},{\"name\":\"linux-x64\",\"os\":\"ubuntu-latest\",\"family\":\"linux\",\"arch\":\"x86_64\"},{\"name\":\"linux-arm64\",\"os\":\"ubuntu-24.04-arm\",\"family\":\"linux\",\"arch\":\"arm64\"},{\"name\":\"macos-arm64\",\"os\":\"${MACOS_ARM_RUNNER}\",\"family\":\"macos\",\"arch\":\"arm64\"},{\"name\":\"macos-intel\",\"os\":\"macos-26-intel\",\"family\":\"macos\",\"arch\":\"x86_64\"}]"
+              platforms="[{\"name\":\"windows-x64\",\"os\":\"windows-latest\",\"target_runner_os\":\"windows-latest\",\"family\":\"windows\",\"arch\":\"x86_64\",\"skip\":false},{\"name\":\"windows-arm64\",\"os\":\"${win_arm_os}\",\"target_runner_os\":\"windows-11-arm\",\"family\":\"windows\",\"arch\":\"arm64\",\"skip\":${skip_win_arm}},{\"name\":\"linux-x64\",\"os\":\"ubuntu-latest\",\"target_runner_os\":\"ubuntu-latest\",\"family\":\"linux\",\"arch\":\"x86_64\",\"skip\":false},{\"name\":\"linux-arm64\",\"os\":\"ubuntu-24.04-arm\",\"target_runner_os\":\"ubuntu-24.04-arm\",\"family\":\"linux\",\"arch\":\"arm64\",\"skip\":false},{\"name\":\"macos-arm64\",\"os\":\"${MACOS_ARM_RUNNER}\",\"target_runner_os\":\"${MACOS_ARM_RUNNER}\",\"family\":\"macos\",\"arch\":\"arm64\",\"skip\":false},{\"name\":\"macos-intel\",\"os\":\"${mac_intel_os}\",\"target_runner_os\":\"macos-26-intel\",\"family\":\"macos\",\"arch\":\"x86_64\",\"skip\":${skip_mac_intel}}]"
               ;;
             windows-x64)
-              platforms='[{"name":"windows-x64","os":"windows-latest","family":"windows","arch":"x86_64"}]'
+              platforms='[{"name":"windows-x64","os":"windows-latest","target_runner_os":"windows-latest","family":"windows","arch":"x86_64","skip":false}]'
               ;;
             windows-arm64)
-              platforms='[{"name":"windows-arm64","os":"windows-11-arm","family":"windows","arch":"arm64"}]'
+              platforms="[{\"name\":\"windows-arm64\",\"os\":\"${win_arm_os}\",\"target_runner_os\":\"windows-11-arm\",\"family\":\"windows\",\"arch\":\"arm64\",\"skip\":${skip_win_arm}}]"
               ;;
             linux-x64)
-              platforms='[{"name":"linux-x64","os":"ubuntu-latest","family":"linux","arch":"x86_64"}]'
+              platforms='[{"name":"linux-x64","os":"ubuntu-latest","target_runner_os":"ubuntu-latest","family":"linux","arch":"x86_64","skip":false}]'
               ;;
             linux-arm64)
-              platforms='[{"name":"linux-arm64","os":"ubuntu-24.04-arm","family":"linux","arch":"arm64"}]'
+              platforms='[{"name":"linux-arm64","os":"ubuntu-24.04-arm","target_runner_os":"ubuntu-24.04-arm","family":"linux","arch":"arm64","skip":false}]'
               ;;
             macos-arm64)
-              platforms="[{\"name\":\"macos-arm64\",\"os\":\"${MACOS_ARM_RUNNER}\",\"family\":\"macos\",\"arch\":\"arm64\"}]"
+              platforms="[{\"name\":\"macos-arm64\",\"os\":\"${MACOS_ARM_RUNNER}\",\"target_runner_os\":\"${MACOS_ARM_RUNNER}\",\"family\":\"macos\",\"arch\":\"arm64\",\"skip\":false}]"
               ;;
             macos-intel)
-              platforms='[{"name":"macos-intel","os":"macos-26-intel","family":"macos","arch":"x86_64"}]'
+              platforms="[{\"name\":\"macos-intel\",\"os\":\"${mac_intel_os}\",\"target_runner_os\":\"macos-26-intel\",\"family\":\"macos\",\"arch\":\"x86_64\",\"skip\":${skip_mac_intel}}]"
               ;;
             *)
               echo "error: invalid platform '$PLATFORM'" >&2
@@ -115,7 +139,7 @@ jobs:
           python3 -B -m unittest discover -s script
 
   cell:
-    name: ${{ matrix.platform.name }} (${{ inputs.method }})
+    name: ${{ matrix.platform.name }} (${{ inputs.method }})${{ matrix.platform.skip && ' [skipped]' || '' }}
     needs: matrix
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 90
@@ -126,6 +150,7 @@ jobs:
     env:
       CELL_PLATFORM_NAME: ${{ matrix.platform.name }}
       CELL_RUNNER_OS: ${{ matrix.platform.os }}
+      CELL_TARGET_RUNNER_OS: ${{ matrix.platform.target_runner_os }}
       CELL_FAMILY: ${{ matrix.platform.family }}
       CELL_EXPECTED_ARCH: ${{ matrix.platform.arch }}
       CELL_METHOD: ${{ inputs.method }}
@@ -179,6 +204,7 @@ jobs:
           echo "Using Python interpreter: ${exe} ($("$exe" --version 2>&1))"
 
       - name: Collect pre-run diagnostics
+        if: ${{ !matrix.platform.skip }}
         shell: bash
         env:
           RESULTS_DIR: ${{ runner.temp }}/lab-results
@@ -188,7 +214,7 @@ jobs:
           "$PYTHON_BIN" -u script/diagnostics.py before
 
       - name: Collect runner hardware specs
-        if: always() && steps.checkout.outcome == 'success' && steps.python.outcome == 'success'
+        if: always() && !matrix.platform.skip && steps.checkout.outcome == 'success' && steps.python.outcome == 'success'
         shell: bash
         env:
           RESULTS_DIR: ${{ runner.temp }}/lab-results
@@ -207,7 +233,7 @@ jobs:
           "$PYTHON_BIN" -u script/profiler.py
 
       - name: Paired Forge vs default comparison
-        if: ${{ success() && inputs.method == 'forge' }}
+        if: ${{ success() && inputs.method == 'forge' && !matrix.platform.skip }}
         shell: bash
         env:
           RESULTS_DIR: ${{ runner.temp }}/lab-results
@@ -217,7 +243,7 @@ jobs:
           "$PYTHON_BIN" -u script/paired.py
 
       - name: Ensure GDB debugger for post-run diagnostics (Linux)
-        if: ${{ success() && matrix.platform.family == 'linux' }}
+        if: ${{ success() && !matrix.platform.skip && matrix.platform.family == 'linux' }}
         continue-on-error: true
         shell: bash
         run: |
@@ -225,13 +251,13 @@ jobs:
           bash script/setup-debugger.sh
 
       - name: Ensure CDB debugger for post-run diagnostics (Windows)
-        if: ${{ success() && matrix.platform.family == 'windows' }}
+        if: ${{ success() && !matrix.platform.skip && matrix.platform.family == 'windows' }}
         continue-on-error: true
         shell: pwsh
         run: ./script/setup-debugger.ps1
 
       - name: Collect post-run diagnostics
-        if: always() && steps.checkout.outcome == 'success' && steps.python.outcome == 'success'
+        if: always() && !matrix.platform.skip && steps.checkout.outcome == 'success' && steps.python.outcome == 'success'
         shell: bash
         env:
           RESULTS_DIR: ${{ runner.temp }}/lab-results

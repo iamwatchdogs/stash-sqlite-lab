@@ -187,8 +187,39 @@ def verify_artifact(root: Path) -> dict:
     for label, tr in refs:
         issues.extend(verify_trace(root, rr, label, tr))
     forge = summary.get("forge") or {}
+    skip_info = summary.get("skip") if isinstance(summary.get("skip"), dict) else None
+    if summary.get("status") == "skipped":
+        if not skip_info:
+            issues.append("skipped summary missing skip metadata")
+        else:
+            ev = skip_info.get("evidence") or {}
+            if summary.get("measured") is not False or summary.get("measurement_status") != "unmeasured":
+                issues.append("skipped summary must record measured=false and measurement_status='unmeasured'")
+            for field in ("version", "target", "reason"):
+                if not isinstance(skip_info.get(field), str) or not skip_info[field].strip():
+                    issues.append(f"skipped summary missing skip.{field}")
+            if not isinstance(ev.get("manifest_url"), str) or not ev["manifest_url"].strip():
+                issues.append("skipped summary missing skip.evidence.manifest_url")
+            sha = ev.get("manifest_sha256")
+            if not isinstance(sha, str) or len(sha) != 64 or any(c not in "0123456789abcdefABCDEF" for c in sha):
+                issues.append("skipped summary invalid skip.evidence.manifest_sha256")
+            if ev.get("manifest_has_target") is not False:
+                issues.append("skipped summary must set skip.evidence.manifest_has_target=false")
+            if ev.get("manual_review_required") is not True:
+                issues.append("skipped summary must set skip.evidence.manual_review_required=true")
+        if paired is not None:
+            issues.append("skipped summary must not include paired.json")
+        if summary.get("benchmarks"):
+            issues.append("skipped summary must not include benchmark results")
+        if summary.get("commands"):
+            issues.append("skipped summary must not record executed commands")
+        for step_name in ("build", "tests", "cache_rebuild", "stress"):
+            if (summary.get(step_name) or {}).get("status") != "skipped":
+                issues.append(f"skipped summary must mark {step_name}.status='skipped'")
     if issues:
         status = "CORRUPT"
+    elif summary.get("status") == "skipped":
+        status = "SKIPPED"
     elif summary.get("status") != "ok":
         status = (
             (
@@ -206,6 +237,12 @@ def verify_artifact(root: Path) -> dict:
     detail = f"method={summary.get('method', '-')} build={(summary.get('build') or {}).get('status', '-')}"
     if forge.get("status"):
         detail += f" forge={forge['status']}"
+    if status == "SKIPPED" and skip_info:
+        detail += (
+            f" version={skip_info.get('version', '-')}"
+            f" target={skip_info.get('target', '-')}"
+            f" measured={summary.get('measurement_status', '-')}"
+        )
     if paired is not None:
         detail += f" paired={paired.get('status', '-')}"
     return {

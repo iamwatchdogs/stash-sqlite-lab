@@ -104,6 +104,76 @@ class VerifyTests(unittest.TestCase):
                 "UPSTREAM_UNSUPPORTED",
             )
 
+    def test_skipped_status_distinct_and_validated(self) -> None:
+        base_skip = {
+            "status": "skipped",
+            "method": "forge",
+            "measured": False,
+            "measurement_status": "unmeasured",
+            "forge": {
+                "status": "skipped_unsupported_target",
+                "skipped": True,
+                "upstream_failure": False,
+            },
+            "skip": {
+                "status": "skipped",
+                "version": "v0.2.4",
+                "target": "x86_64-apple-darwin",
+                "reason": "no prebuilt artifact in audited manifest",
+                "measurement_status": "unmeasured",
+                "measured": False,
+                "manual_review_required": True,
+                "evidence": {
+                    "version": "v0.2.4",
+                    "target": "x86_64-apple-darwin",
+                    "manifest_url": "https://github.com/0xtlt/forge/releases/download/v0.2.4/manifest.json",
+                    "manifest_sha256": "695e6cec11ad6b0f7a65de43ad45afd9b0edaebf1300a506e3c7f3cbea177cab",
+                    "manifest_has_target": False,
+                    "manual_review_required": True,
+                },
+            },
+            "build": {"status": "skipped"},
+            "tests": {"status": "skipped"},
+            "cache_rebuild": {"status": "skipped"},
+            "benchmarks": [],
+            "stress": {"status": "skipped"},
+            "commands": [],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            res = verify.verify_artifact(make_artifact(Path(td) / "skip_ok", summary=base_skip))
+            self.assertEqual(res["status"], "SKIPPED")
+            self.assertEqual(res["issues"], [])
+            self.assertIn("version=v0.2.4", res["detail"])
+            self.assertIn("target=x86_64-apple-darwin", res["detail"])
+            self.assertIn("measured=unmeasured", res["detail"])
+
+            bad_measured = dict(base_skip, measured=True)
+            self.assertEqual(
+                verify.verify_artifact(make_artifact(Path(td) / "skip_m", summary=bad_measured))["status"],
+                "CORRUPT",
+            )
+            bad_cmds = dict(base_skip, commands=[{"label": "forge_install_unix"}])
+            self.assertEqual(
+                verify.verify_artifact(make_artifact(Path(td) / "skip_c", summary=bad_cmds))["status"],
+                "CORRUPT",
+            )
+            bad_build = dict(base_skip, build={"status": "ok"})
+            self.assertEqual(
+                verify.verify_artifact(make_artifact(Path(td) / "skip_b", summary=bad_build))["status"],
+                "CORRUPT",
+            )
+            bad_paired = verify.verify_artifact(
+                make_artifact(Path(td) / "skip_p", summary=base_skip, paired={"status": "ok", "trials": []})
+            )
+            self.assertEqual(bad_paired["status"], "CORRUPT")
+            self.assertTrue(any("paired.json" in i for i in bad_paired["issues"]))
+            bad_no_meta = dict(base_skip)
+            del bad_no_meta["skip"]
+            self.assertEqual(
+                verify.verify_artifact(make_artifact(Path(td) / "skip_n", summary=bad_no_meta))["status"],
+                "CORRUPT",
+            )
+
     def test_rejects_corruption_traversal_self_and_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = make_artifact(Path(td) / "bad")

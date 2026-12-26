@@ -11,9 +11,10 @@ import sys
 from pathlib import Path
 
 if __package__:
-    from . import common
+    from . import common, diagnostics
 else:
     import common
+    import diagnostics
 
 VARIANTS_10K = [
     "baseline",
@@ -44,10 +45,75 @@ TEST_RESULT_RE = re.compile(
 )
 
 FORGE_INSTALL_ERROR_RE = re.compile(r"(forge-install:\s*error:\s*[^\r\n]+)", re.IGNORECASE)
-WINDOWS_ARM64_UNSUPPORTED_RE = re.compile(
-    r"no prebuilt forge for this windows\s*\(arm64\)",
-    re.IGNORECASE,
+
+AUDITED_FORGE_VERSION = "v0.2.4"
+AUDITED_FORGE_MANIFEST_URL = (
+    "https://github.com/0xtlt/forge/releases/download/v0.2.4/manifest.json"
 )
+AUDITED_FORGE_MANIFEST_SHA256 = (
+    "695e6cec11ad6b0f7a65de43ad45afd9b0edaebf1300a506e3c7f3cbea177cab"
+)
+UNSUPPORTED_FORGE_TARGETS: dict[str, str] = {
+    "macos-intel": "x86_64-apple-darwin",
+    "windows-arm64": "aarch64-pc-windows-msvc",
+}
+
+
+def evaluate_forge_policy(*, method: str, platform_name: str, forge_version: str) -> dict | None:
+    """Return skip or review-required policy decision for unsupported Forge targets.
+
+    Returns None when normal execution should proceed (default method or one of
+    the four supported Forge platforms).
+    """
+    if method != "forge":
+        return None
+    target = UNSUPPORTED_FORGE_TARGETS.get(platform_name)
+    if target is None:
+        return None
+    if forge_version == AUDITED_FORGE_VERSION:
+        reason = (
+            f"No prebuilt Forge {forge_version} artifact for target {target} "
+            f"({platform_name}) in audited official manifest; source fallback is "
+            "disabled and manual review is required before enabling a new version."
+        )
+        return {
+            "action": "skip",
+            "version": forge_version,
+            "target": target,
+            "reason": reason,
+            "evidence": {
+                "version": forge_version,
+                "target": target,
+                "manifest_url": AUDITED_FORGE_MANIFEST_URL,
+                "manifest_sha256": AUDITED_FORGE_MANIFEST_SHA256,
+                "manifest_has_target": False,
+                "source": "audited_static_manifest",
+                "network_checked": False,
+                "manual_review_required": True,
+            },
+        }
+    reason = (
+        f"Forge version {forge_version!r} has not been manually reviewed for "
+        f"{platform_name} ({target}); audited manifest gate is {AUDITED_FORGE_VERSION} "
+        f"({AUDITED_FORGE_MANIFEST_URL}). Source fallback is disabled; manually review "
+        "the new release manifest before updating the gate."
+    )
+    return {
+        "action": "require_review",
+        "version": forge_version,
+        "target": target,
+        "audited_version": AUDITED_FORGE_VERSION,
+        "reason": reason,
+        "evidence": {
+            "requested_version": forge_version,
+            "audited_version": AUDITED_FORGE_VERSION,
+            "audited_manifest_url": AUDITED_FORGE_MANIFEST_URL,
+            "audited_manifest_sha256": AUDITED_FORGE_MANIFEST_SHA256,
+            "target": target,
+            "network_checked": False,
+            "manual_review_required": True,
+        },
+    }
 
 
 def parse_test_outcomes(stdout: str, stderr: str) -> dict:
@@ -219,78 +285,6 @@ def setup_rustup(
     return {"env": env, "info": info}
 
 
-def _build_forge_from_source(
-    env: dict[str, str],
-    *,
-    forge_version: str,
-    toolchain: str,
-    runner_temp: Path,
-    results_dir: Path,
-    commands: list[dict],
-) -> bool:
-    """Fallback source build and setup for Intel macOS."""
-    forge_src = runner_temp / f"forge-{forge_version}"
-    if forge_src.exists():
-        shutil.rmtree(forge_src)
-
-    r_clone = common.run_cmd(
-        "forge_source_clone",
-        ["git", "clone", "--depth", "1", "--branch", forge_version, "https://github.com/0xtlt/forge.git", str(forge_src)],
-        results_dir=results_dir,
-        cwd=runner_temp,
-        env=env,
-        timeout=600,
-        tag="lab",
-    )
-    commands.append(common.command_record(r_clone))
-
-    r_comp = common.run_cmd(
-        "forge_source_rustup_components",
-        ["rustup", "component", "add", "rustc-dev", "rust-src", "llvm-tools", "--toolchain", toolchain],
-        results_dir=results_dir,
-        cwd=runner_temp,
-        env=env,
-        timeout=600,
-        tag="lab",
-    )
-    commands.append(common.command_record(r_comp))
-
-    if r_clone["returncode"] != 0 or r_comp["returncode"] != 0:
-        return False
-
-    src_env = env.copy()
-    src_env["RUSTC_BOOTSTRAP"] = "1"
-    r_src_build = common.run_cmd(
-        "forge_source_build",
-        ["cargo", f"+{toolchain}", "build", "--release", "-p", "rustc_codegen_forge", "-p", "forge-tool"],
-        results_dir=results_dir,
-        cwd=forge_src,
-        env=src_env,
-        timeout=1800,
-        tag="lab",
-    )
-    commands.append(common.command_record(r_src_build))
-    if r_src_build["returncode"] != 0:
-        return False
-
-    r_src_setup = common.run_cmd(
-        "forge_source_setup",
-        [
-            str(forge_src / "target" / "release" / "forge"),
-            "setup",
-            "--backend",
-            str(forge_src / "target" / "release" / "librustc_codegen_forge.dylib"),
-        ],
-        results_dir=results_dir,
-        cwd=forge_src,
-        env=src_env,
-        timeout=300,
-        tag="lab",
-    )
-    commands.append(common.command_record(r_src_setup))
-    return r_src_setup["returncode"] == 0
-
-
 def install_forge(
     base_env: dict[str, str],
     *,
@@ -303,13 +297,44 @@ def install_forge(
     commands: list[dict],
     failures: list[str],
 ) -> dict:
-    """Install Forge using the official installer (or Intel macOS source build)."""
+    """Install Forge using the official installer (no source fallback)."""
+    del toolchain, runner_temp  # retained for caller signature compatibility
     env = base_env.copy()
     env["FORGE_VERSION"] = forge_version
     env["FORGE_EXPERIMENTAL_WINDOWS"] = "1"
     env["FORGE_NO_LLVM_FALLBACK"] = "1"
     forge_home = Path(env.get("FORGE_HOME") or str(Path.home() / ".forge"))
     forge_bin = forge_home / "bin"
+
+    policy = evaluate_forge_policy(method="forge", platform_name=platform_name, forge_version=forge_version)
+    if policy is not None:
+        is_skip = policy["action"] == "skip"
+        state = {
+            "requested_version": forge_version,
+            "target": policy["target"],
+            "forge_home": str(forge_home),
+            "forge_bin": str(forge_bin),
+            "status": "skipped_unsupported_target" if is_skip else "unreviewed_version",
+            "skipped": is_skip,
+            "installer_mode": None,
+            "installer_ok": False,
+            "installer_returncode": None,
+            "upstream_failure": False,
+            "upstream_error": None,
+            "source_fallback_disabled": True,
+            "manual_review_required": True,
+            "forge_path": None,
+            "forge_in_home_bin": False,
+            "version": None,
+            "version_ok": False,
+            "doctor_ok": False,
+            "reason": policy["reason"],
+            "evidence": policy["evidence"],
+            "error": None if is_skip else policy["reason"],
+        }
+        if not is_skip:
+            failures.append(policy["reason"])
+        return {"env": env, "state": state, "available": False}
 
     state = {
         "requested_version": forge_version,
@@ -321,8 +346,7 @@ def install_forge(
         "installer_returncode": None,
         "upstream_failure": False,
         "upstream_error": None,
-        "source_build_attempted": False,
-        "source_build_ok": False,
+        "source_fallback_disabled": True,
         "forge_path": None,
         "forge_in_home_bin": False,
         "version": None,
@@ -378,42 +402,11 @@ def install_forge(
         if is_upstream:
             state["upstream_failure"] = True
             state["upstream_error"] = err_detail
-
-        is_win_arm_unsupported = platform_name == "windows-arm64" or bool(
-            err_detail and WINDOWS_ARM64_UNSUPPORTED_RE.search(err_detail)
-        )
-        if is_win_arm_unsupported:
-            state["status"] = "unsupported_windows_arm64"
-            state["upstream_failure"] = True
-            state["error"] = err_detail
-            rc_note = f" (installer exited {r_inst['returncode']})" if r_inst["returncode"] == 0 else ""
-            failures.append(f"Forge {forge_version} upstream failure on {platform_name}{rc_note}: {err_detail}")
-            return {"env": env, "state": state, "available": False}
-
-        if platform_name == "macos-intel":
-            state["status"] = "installer_rejected_attempting_source_build"
-            state["source_build_attempted"] = True
-            state["source_build_ok"] = _build_forge_from_source(
-                env,
-                forge_version=forge_version,
-                toolchain=toolchain,
-                runner_temp=runner_temp,
-                results_dir=results_dir,
-                commands=commands,
-            )
-            if not state["source_build_ok"]:
-                state["status"] = "source_build_failed"
-                msg = f"Forge Intel macOS installer rejected ({err_detail}) and source build/setup failed"
-                state["error"] = msg
-                failures.append(msg)
-                return {"env": env, "state": state, "available": False}
-            state["status"] = "installed_from_source"
-        else:
-            state["status"] = "installer_failed"
-            state["error"] = err_detail
-            label = "upstream failure" if is_upstream else "installer failed"
-            failures.append(f"Forge {label} on {platform_name}: {err_detail}")
-            return {"env": env, "state": state, "available": False}
+        state["status"] = "installer_failed"
+        state["error"] = err_detail
+        label = "upstream failure" if is_upstream else "installer failed"
+        failures.append(f"Forge {label} on {platform_name}: {err_detail}")
+        return {"env": env, "state": state, "available": False}
     else:
         state["status"] = "installed_official"
 
@@ -544,6 +537,32 @@ def build_initial_command(tool_name: str, tool_exe: str, *, env: dict[str, str],
 
 def write_step_summary(summary: dict, *, platform_name: str, runner_os_label: str, method: str) -> None:
     """Append a Markdown summary of the matrix cell to GITHUB_STEP_SUMMARY."""
+    if summary.get("status") == "skipped" and isinstance(summary.get("skip"), dict):
+        sk = summary["skip"]
+        ev = sk.get("evidence") or {}
+        lines = [
+            f"## {platform_name} / `{method}` — SKIPPED (UNMEASURED)",
+            "",
+            "| Field | Value |",
+            "|---|---|",
+            f"| Evidence runner | `{runner_os_label}` |",
+            f"| Target runner | `{summary.get('target_runner_os') or runner_os_label}` |",
+            f"| Status | `skipped` (`{sk.get('measurement_status', 'unmeasured')}`) |",
+            f"| Forge version | `{sk.get('version', '-')}` |",
+            f"| Target triple | `{sk.get('target', '-')}` |",
+            f"| Reason | {str(sk.get('reason', '-')).replace('|', '/')} |",
+            f"| Manifest URL | `{ev.get('manifest_url', '-')}` |",
+            f"| Manifest SHA-256 | `{ev.get('manifest_sha256', '-')}` |",
+            f"| Manifest has target | `{ev.get('manifest_has_target')}` |",
+            f"| Network check | `skipped (audited static evidence)` |",
+            f"| Source fallback | `disabled` |",
+            f"| Manual review required | `{sk.get('manual_review_required')}` |",
+            "| Build / tests / benchmarks / stress / paired / diagnostics | `skipped` |",
+            "",
+        ]
+        common.append_github_summary(lines)
+        return
+
     host = summary.get("host", {})
     rust = summary.get("rust", {})
     lines = [
@@ -630,6 +649,7 @@ def main() -> int:
     forge_version = os.environ.get("FORGE_VERSION", common.DEFAULT_FORGE_VERSION)
     platform_name = os.environ["CELL_PLATFORM_NAME"]
     runner_os_label = os.environ["CELL_RUNNER_OS"]
+    target_runner_os = os.environ.get("CELL_TARGET_RUNNER_OS") or runner_os_label
     family = os.environ["CELL_FAMILY"]
     expected_arch = os.environ["CELL_EXPECTED_ARCH"]
     method = os.environ["CELL_METHOD"]
@@ -639,7 +659,6 @@ def main() -> int:
     ext = common.exe_ext(family)
 
     results_dir.mkdir(parents=True, exist_ok=True)
-    (results_dir / "logs").mkdir(parents=True, exist_ok=True)
 
     commands: list[dict] = []
     failures: list[str] = []
@@ -648,6 +667,7 @@ def main() -> int:
         "timestamp_utc": common.utc_now(),
         "platform": platform_name,
         "runner_os": runner_os_label,
+        "target_runner_os": target_runner_os,
         "family": family,
         "method": method,
         "status": "failed",
@@ -662,6 +682,67 @@ def main() -> int:
         "failures": failures,
         "commands": commands,
     }
+
+    policy = evaluate_forge_policy(method=method, platform_name=platform_name, forge_version=forge_version)
+    if policy is not None:
+        is_skip = policy["action"] == "skip"
+        reason = policy["reason"]
+        summary["status"] = "skipped" if is_skip else "failed"
+        summary["measured"] = False
+        summary["measurement_status"] = "unmeasured"
+        summary["forge"] = {
+            "requested_version": forge_version,
+            "target": policy["target"],
+            "status": "skipped_unsupported_target" if is_skip else "unreviewed_version",
+            "skipped": is_skip,
+            "upstream_failure": False,
+            "source_fallback_disabled": True,
+            "manual_review_required": True,
+            "reason": reason,
+            "evidence": policy["evidence"],
+            "error": None if is_skip else reason,
+        }
+        summary["build"] = {"tool": "forge", "status": "skipped", "reason": reason}
+        summary["tests"] = {"tool": "forge", "status": "skipped", "reason": reason}
+        summary["cache_rebuild"] = {"tool": "forge", "status": "skipped", "reason": reason}
+        summary["stress"] = {"iters": STRESS_ITERS, "status": "skipped", "reason": reason}
+        if is_skip:
+            summary["skip_reason"] = reason
+            summary["skip"] = {
+                "status": "skipped",
+                "reason": reason,
+                "version": policy["version"],
+                "target": policy["target"],
+                "measurement_status": "unmeasured",
+                "measured": False,
+                "source_fallback_disabled": True,
+                "manual_review_required": True,
+                "evidence": policy["evidence"],
+            }
+            notice = (
+                f"Skipped {platform_name} (forge {policy['version']}, target {policy['target']}, unmeasured): "
+                f"{reason} manifest_sha256={policy['evidence']['manifest_sha256']}"
+            )
+            print(notice, flush=True)
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                safe_notice = notice.replace("%", "%25").replace("\r", " ").replace("\n", " ")
+                print(f"::notice title=Forge {platform_name} skipped (unmeasured)::{safe_notice}", flush=True)
+        else:
+            summary["forge"]["audited_version"] = policy["audited_version"]
+            failures.append(reason)
+            print(f"error: {reason}", file=sys.stderr, flush=True)
+
+        (results_dir / "summary.json").write_bytes((json.dumps(summary, indent=2) + "\n").encode("utf-8"))
+        diag_dir = results_dir / "diagnostics"
+        diag_dir.mkdir(parents=True, exist_ok=True)
+        diagnostics.build_artifact_manifest(results_dir, diag_dir / "manifest.json")
+        try:
+            write_step_summary(summary, platform_name=platform_name, runner_os_label=runner_os_label, method=method)
+        except Exception as exc:
+            print(f"[lab] failed to write GITHUB_STEP_SUMMARY: {exc}", file=sys.stderr, flush=True)
+        return 0 if is_skip else 1
+
+    (results_dir / "logs").mkdir(parents=True, exist_ok=True)
 
     try:
         host = detect_host_arch(family=family, expected_arch=expected_arch, results_dir=results_dir, commands=commands)

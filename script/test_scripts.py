@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -18,6 +22,7 @@ import common  # noqa: E402
 import hardware  # noqa: E402
 import paired  # noqa: E402
 import profiler  # noqa: E402
+import verify  # noqa: E402
 
 
 class CommonTests(unittest.TestCase):
@@ -133,8 +138,111 @@ class ProfilerTests(unittest.TestCase):
         self.assertIsNone(err_ok)
         self.assertFalse(is_upstream_ok)
 
-    def test_install_forge_windows_arm64_exit_zero_does_not_silently_pass(self) -> None:
-        exact = "forge-install: error: no prebuilt Forge for this Windows (ARM64)"
+    def test_evaluate_forge_policy_scopes_skip_and_requires_review_for_new_versions(self) -> None:
+        for plat in ("windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-arm64", "macos-intel"):
+            self.assertIsNone(
+                profiler.evaluate_forge_policy(method="default", platform_name=plat, forge_version="v0.2.4")
+            )
+            self.assertIsNone(
+                profiler.evaluate_forge_policy(method="default", platform_name=plat, forge_version="v0.2.5")
+            )
+
+        for plat in ("windows-x64", "linux-x64", "linux-arm64", "macos-arm64"):
+            self.assertIsNone(
+                profiler.evaluate_forge_policy(method="forge", platform_name=plat, forge_version="v0.2.4")
+            )
+
+        expected = {
+            "macos-intel": "x86_64-apple-darwin",
+            "windows-arm64": "aarch64-pc-windows-msvc",
+        }
+        for plat, target in expected.items():
+            skip = profiler.evaluate_forge_policy(method="forge", platform_name=plat, forge_version="v0.2.4")
+            assert skip is not None
+            self.assertEqual(skip["action"], "skip")
+            self.assertEqual(skip["version"], "v0.2.4")
+            self.assertEqual(skip["target"], target)
+            self.assertEqual(
+                skip["evidence"]["manifest_url"],
+                "https://github.com/0xtlt/forge/releases/download/v0.2.4/manifest.json",
+            )
+            self.assertEqual(
+                skip["evidence"]["manifest_sha256"],
+                "695e6cec11ad6b0f7a65de43ad45afd9b0edaebf1300a506e3c7f3cbea177cab",
+            )
+            self.assertFalse(skip["evidence"]["manifest_has_target"])
+            self.assertFalse(skip["evidence"]["network_checked"])
+            self.assertTrue(skip["evidence"]["manual_review_required"])
+
+            for bad_ver in ("v0.2.5", "", "latest"):
+                review = profiler.evaluate_forge_policy(method="forge", platform_name=plat, forge_version=bad_ver)
+                assert review is not None
+                self.assertEqual(review["action"], "require_review")
+                self.assertEqual(review["audited_version"], "v0.2.4")
+                self.assertEqual(review["target"], target)
+                self.assertTrue(review["evidence"]["manual_review_required"])
+
+    def test_install_forge_guards_unsupported_targets_and_removes_source_fallback(self) -> None:
+        for plat, family, target in (
+            ("windows-arm64", "windows", "aarch64-pc-windows-msvc"),
+            ("macos-intel", "macos", "x86_64-apple-darwin"),
+        ):
+            commands: list[dict] = []
+            failures: list[str] = []
+            with tempfile.TemporaryDirectory() as tmp:
+                with (
+                    mock.patch.object(profiler.shutil, "which") as which_mock,
+                    mock.patch.object(profiler.common, "run_cmd") as run_mock,
+                ):
+                    out = profiler.install_forge(
+                        {"PATH": "/usr/bin"},
+                        platform_name=plat,
+                        family=family,
+                        forge_version="v0.2.4",
+                        toolchain="1.100.1",
+                        runner_temp=Path(tmp),
+                        results_dir=Path(tmp),
+                        commands=commands,
+                        failures=failures,
+                    )
+            which_mock.assert_not_called()
+            run_mock.assert_not_called()
+            self.assertFalse(out["available"])
+            self.assertEqual(commands, [])
+            self.assertEqual(failures, [])
+            self.assertEqual(out["state"]["status"], "skipped_unsupported_target")
+            self.assertTrue(out["state"]["skipped"])
+            self.assertTrue(out["state"]["source_fallback_disabled"])
+            self.assertEqual(out["state"]["target"], target)
+
+            # Unreviewed version fails without invoking installer or source fallback.
+            failures_rev: list[str] = []
+            with tempfile.TemporaryDirectory() as tmp:
+                with (
+                    mock.patch.object(profiler.shutil, "which") as which_mock,
+                    mock.patch.object(profiler.common, "run_cmd") as run_mock,
+                ):
+                    out_rev = profiler.install_forge(
+                        {"PATH": "/usr/bin"},
+                        platform_name=plat,
+                        family=family,
+                        forge_version="v0.2.5",
+                        toolchain="1.100.1",
+                        runner_temp=Path(tmp),
+                        results_dir=Path(tmp),
+                        commands=[],
+                        failures=failures_rev,
+                    )
+            which_mock.assert_not_called()
+            run_mock.assert_not_called()
+            self.assertFalse(out_rev["available"])
+            self.assertEqual(out_rev["state"]["status"], "unreviewed_version")
+            self.assertFalse(out_rev["state"]["skipped"])
+            self.assertEqual(len(failures_rev), 1)
+            self.assertIn("v0.2.5", failures_rev[0])
+
+        # Supported Forge platform still surfaces exit-0 installer errors without source fallback.
+        exact = "forge-install: error: unsupported archive layout"
         fake_res = {
             "label": "forge_install_windows",
             "cmd": "pwsh ...",
@@ -152,34 +260,231 @@ class ProfilerTests(unittest.TestCase):
             "stdout_log": "logs/forge_install_windows.stdout.log",
             "stderr_log": "logs/forge_install_windows.stderr.log",
         }
-        commands: list[dict] = []
-        failures: list[str] = []
+        failures_sup: list[str] = []
         with tempfile.TemporaryDirectory() as tmp:
             with (
                 mock.patch.object(profiler.shutil, "which", return_value="C:\\pwsh.exe"),
                 mock.patch.object(profiler.common, "run_cmd", return_value=fake_res),
             ):
-                out = profiler.install_forge(
+                out_sup = profiler.install_forge(
                     {"PATH": "C:\\Windows"},
-                    platform_name="windows-arm64",
+                    platform_name="windows-x64",
                     family="windows",
                     forge_version="v0.2.4",
                     toolchain="1.100.1",
                     runner_temp=Path(tmp),
                     results_dir=Path(tmp),
-                    commands=commands,
-                    failures=failures,
+                    commands=[],
+                    failures=failures_sup,
                 )
-        self.assertFalse(out["available"])
-        state = out["state"]
-        self.assertEqual(state["status"], "unsupported_windows_arm64")
-        self.assertEqual(state["installer_returncode"], 0)
-        self.assertFalse(state["installer_ok"])
-        self.assertTrue(state["upstream_failure"])
-        self.assertEqual(state["upstream_error"], exact)
-        self.assertEqual(state["error"], exact)
-        self.assertEqual(len(failures), 1)
-        self.assertIn(exact, failures[0])
+        self.assertFalse(out_sup["available"])
+        self.assertEqual(out_sup["state"]["status"], "installer_failed")
+        self.assertTrue(out_sup["state"]["upstream_failure"])
+        self.assertEqual(out_sup["state"]["upstream_error"], exact)
+        self.assertTrue(out_sup["state"]["source_fallback_disabled"])
+        self.assertFalse(hasattr(profiler, "_build_forge_from_source"))
+
+    def test_main_direct_invocation_skips_audited_unsupported_forge_and_writes_evidence(self) -> None:
+        for plat, family, arch, target, target_os in (
+            ("windows-arm64", "windows", "arm64", "aarch64-pc-windows-msvc", "windows-11-arm"),
+            ("macos-intel", "macos", "x86_64", "x86_64-apple-darwin", "macos-26-intel"),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                results_dir = Path(tmp) / "results"
+                gh_summary = Path(tmp) / "step-summary.md"
+                env = {
+                    "CELL_PLATFORM_NAME": plat,
+                    "CELL_RUNNER_OS": "ubuntu-latest",
+                    "CELL_TARGET_RUNNER_OS": target_os,
+                    "CELL_FAMILY": family,
+                    "CELL_EXPECTED_ARCH": arch,
+                    "CELL_METHOD": "forge",
+                    "FORGE_VERSION": "v0.2.4",
+                    "RESULTS_DIR": str(results_dir),
+                    "RUNNER_TEMP": tmp,
+                    "GITHUB_STEP_SUMMARY": str(gh_summary),
+                    "GITHUB_ACTIONS": "true",
+                }
+                stdout_buf = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.object(profiler, "detect_host_arch") as arch_mock,
+                    mock.patch.object(profiler, "setup_rustup") as rust_mock,
+                    mock.patch.object(profiler, "install_forge") as forge_mock,
+                    mock.patch.object(profiler.common, "run_cmd") as run_mock,
+                    mock.patch.object(profiler, "_run_benchmarks") as bench_mock,
+                    mock.patch.object(profiler, "_run_stress") as stress_mock,
+                    redirect_stdout(stdout_buf),
+                ):
+                    rc = profiler.main()
+
+                self.assertEqual(rc, 0)
+                for m in (arch_mock, rust_mock, forge_mock, run_mock, bench_mock, stress_mock):
+                    m.assert_not_called()
+
+                out_text = stdout_buf.getvalue()
+                self.assertIn(f"::notice title=Forge {plat} skipped (unmeasured)::", out_text)
+                self.assertIn(target, out_text)
+                self.assertIn(profiler.AUDITED_FORGE_MANIFEST_SHA256, out_text)
+
+                summary = json.loads((results_dir / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(summary["status"], "skipped")
+                self.assertFalse(summary["measured"])
+                self.assertEqual(summary["measurement_status"], "unmeasured")
+                self.assertEqual(summary["runner_os"], "ubuntu-latest")
+                self.assertEqual(summary["target_runner_os"], target_os)
+                self.assertEqual(summary["commands"], [])
+                self.assertEqual(summary["failures"], [])
+                self.assertEqual(summary["benchmarks"], [])
+                self.assertEqual(summary["forge"]["status"], "skipped_unsupported_target")
+                self.assertFalse(summary["forge"]["upstream_failure"])
+                self.assertEqual(summary["skip"]["version"], "v0.2.4")
+                self.assertEqual(summary["skip"]["target"], target)
+                self.assertFalse(summary["skip"]["evidence"]["network_checked"])
+                self.assertTrue(summary["skip"]["evidence"]["manual_review_required"])
+                for step_name in ("build", "tests", "cache_rebuild", "stress"):
+                    self.assertEqual(summary[step_name]["status"], "skipped")
+
+                step_md = gh_summary.read_text(encoding="utf-8")
+                self.assertIn("SKIPPED (UNMEASURED)", step_md)
+                self.assertIn(target, step_md)
+                self.assertIn("v0.2.4", step_md)
+                self.assertIn(profiler.AUDITED_FORGE_MANIFEST_SHA256, step_md)
+
+                verified = verify.verify_artifact(results_dir)
+                self.assertEqual(verified["status"], "SKIPPED")
+                self.assertEqual(verified["issues"], [])
+                self.assertIn(f"target={target}", verified["detail"])
+                self.assertIn("measured=unmeasured", verified["detail"])
+
+    def test_main_direct_invocation_rejects_unreviewed_forge_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            results_dir = Path(tmp) / "results"
+            gh_summary = Path(tmp) / "step-summary.md"
+            env = {
+                "CELL_PLATFORM_NAME": "macos-intel",
+                "CELL_RUNNER_OS": "macos-26-intel",
+                "CELL_FAMILY": "macos",
+                "CELL_EXPECTED_ARCH": "x86_64",
+                "CELL_METHOD": "forge",
+                "FORGE_VERSION": "v0.2.5",
+                "RESULTS_DIR": str(results_dir),
+                "RUNNER_TEMP": tmp,
+                "GITHUB_STEP_SUMMARY": str(gh_summary),
+            }
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(profiler, "detect_host_arch") as arch_mock,
+                mock.patch.object(profiler, "setup_rustup") as rust_mock,
+                mock.patch.object(profiler, "install_forge") as forge_mock,
+                mock.patch.object(profiler.common, "run_cmd") as run_mock,
+                redirect_stderr(stderr_buf),
+            ):
+                rc = profiler.main()
+
+            self.assertEqual(rc, 1)
+            for m in (arch_mock, rust_mock, forge_mock, run_mock):
+                m.assert_not_called()
+            summary = json.loads((results_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["status"], "failed")
+            self.assertFalse(summary["measured"])
+            self.assertEqual(summary["measurement_status"], "unmeasured")
+            self.assertEqual(summary["forge"]["status"], "unreviewed_version")
+            self.assertEqual(summary["forge"]["audited_version"], "v0.2.4")
+            self.assertEqual(summary["commands"], [])
+            self.assertTrue((results_dir / "diagnostics" / "manifest.json").is_file())
+            self.assertEqual(verify.verify_artifact(results_dir)["status"], "FAILED")
+
+    def test_cell_workflow_matrix_routing_and_step_guards(self) -> None:
+        cell_yml = SCRIPT_DIR.parent / ".github" / "workflows" / "cell.yml"
+        text = cell_yml.read_text(encoding="utf-8")
+        match = re.search(
+            r"- name: Resolve platform matrix.*?        run: \|\n(?P<body>(?:          [^\n]*\n|\n(?=          ))+)",
+            text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        script = "\n".join(line[10:] if line.startswith("          ") else "" for line in match.group("body").splitlines())
+
+        def resolve(method: str, plat: str, forge_ver: str = "v0.2.4") -> tuple[int, list[dict] | None, str]:
+            with tempfile.TemporaryDirectory() as td:
+                gh_out = Path(td) / "gh_out"
+                gh_out.write_text("", encoding="utf-8")
+                proc = subprocess.run(
+                    ["bash", "-c", script],
+                    env={
+                        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                        "METHOD": method,
+                        "PLATFORM": plat,
+                        "MACOS_ARM_RUNNER": "macos-latest",
+                        "FORGE_VERSION": forge_ver,
+                        "GITHUB_OUTPUT": str(gh_out),
+                    },
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                if proc.returncode != 0:
+                    return proc.returncode, None, proc.stderr
+                out_line = gh_out.read_text(encoding="utf-8").strip()
+                return 0, json.loads(out_line.split("platforms=", 1)[1]), proc.stderr
+
+        rc, default_all, _ = resolve("default", "all")
+        self.assertEqual(rc, 0)
+        assert default_all is not None
+        self.assertEqual(len(default_all), 6)
+        self.assertTrue(all(not e["skip"] for e in default_all))
+        by_name_def = {e["name"]: e for e in default_all}
+        self.assertEqual(by_name_def["windows-arm64"]["os"], "windows-11-arm")
+        self.assertEqual(by_name_def["macos-intel"]["os"], "macos-26-intel")
+
+        rc, forge_all, _ = resolve("forge", "all", "v0.2.4")
+        self.assertEqual(rc, 0)
+        assert forge_all is not None
+        by_name_fg = {e["name"]: e for e in forge_all}
+        for skipped_name, orig_os in (("windows-arm64", "windows-11-arm"), ("macos-intel", "macos-26-intel")):
+            self.assertTrue(by_name_fg[skipped_name]["skip"])
+            self.assertEqual(by_name_fg[skipped_name]["os"], "ubuntu-latest")
+            self.assertEqual(by_name_fg[skipped_name]["target_runner_os"], orig_os)
+        for active_name, orig_os in (
+            ("windows-x64", "windows-latest"),
+            ("linux-x64", "ubuntu-latest"),
+            ("linux-arm64", "ubuntu-24.04-arm"),
+            ("macos-arm64", "macos-latest"),
+        ):
+            self.assertFalse(by_name_fg[active_name]["skip"])
+            self.assertEqual(by_name_fg[active_name]["os"], orig_os)
+
+        for single, orig_os in (("windows-arm64", "windows-11-arm"), ("macos-intel", "macos-26-intel")):
+            rc, entries, _ = resolve("forge", single, "v0.2.4")
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(entries or []), 1)
+            self.assertTrue(entries[0]["skip"])
+            self.assertEqual(entries[0]["os"], "ubuntu-latest")
+            self.assertEqual(entries[0]["target_runner_os"], orig_os)
+
+        rc, entries_linux, _ = resolve("forge", "linux-x64", "v0.2.4")
+        self.assertEqual(rc, 0)
+        self.assertFalse(entries_linux[0]["skip"])
+
+        for plat in ("all", "windows-arm64", "macos-intel"):
+            rc, _, stderr = resolve("forge", plat, "v0.2.5")
+            self.assertNotEqual(rc, 0)
+            self.assertIn("manually reviewed", stderr)
+
+        self.assertIn(f'AUDITED_FORGE_VERSION="{profiler.AUDITED_FORGE_VERSION}"', text)
+        for step_name in (
+            "Collect pre-run diagnostics",
+            "Collect runner hardware specs",
+            "Paired Forge vs default comparison",
+            "Ensure GDB debugger for post-run diagnostics (Linux)",
+            "Ensure CDB debugger for post-run diagnostics (Windows)",
+            "Collect post-run diagnostics",
+        ):
+            step_match = re.search(rf"- name: {re.escape(step_name)}\n\s+if: ([^\n]+)", text)
+            self.assertIsNotNone(step_match, step_name)
+            self.assertIn("!matrix.platform.skip", step_match.group(1), step_name)
 
     def test_build_initial_command_keeps_forge_exact_and_enables_cargo_timings(self) -> None:
         with mock.patch.object(profiler.common, "cargo_supports_timings", return_value=True):
