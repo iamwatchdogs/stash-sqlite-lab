@@ -452,7 +452,7 @@ fn verify_final_state(
     expected_final: &HashMap<i64, String>,
     latest_snapshot: Option<&Path>,
     dir: &Path,
-) -> Result<(usize, bool, bool, bool, bool, bool)> {
+) -> Result<(usize, bool, bool, bool, bool)> {
     let mut lost_writes = 0_usize;
     let mut final_text_verified = true;
     for (&id, expected_body) in expected_final {
@@ -471,28 +471,25 @@ fn verify_final_state(
         }
     }
     let fts_consistent = check_fts_consistent(conn)?;
-    let integrity_ok = integrity(conn).is_ok();
+    integrity(conn)?;
+    let integrity_ok = true;
     let backup_restore_verified = match latest_snapshot {
         Some(snap) => {
             let restore_path = dir.join("restored_verify.db");
             let mut dest = open(&restore_path)?;
-            let restored = transfer::restore(snap, &mut dest).is_ok();
-            let check = integrity(&dest).is_ok();
-            let _ = fs::remove_file(&restore_path);
-            let _ = fs::remove_file(restore_path.with_extension("db-wal"));
-            let _ = fs::remove_file(restore_path.with_extension("db-shm"));
-            restored && check
+            transfer::restore(snap, &mut dest)?;
+            integrity(&dest)?;
+            drop(dest);
+            true
         }
         None => false,
     };
-    let residue_ok = residue(dir).is_ok();
     Ok((
         lost_writes,
         final_text_verified,
         fts_consistent,
         integrity_ok,
         backup_restore_verified,
-        residue_ok,
     ))
 }
 
@@ -502,18 +499,22 @@ fn file_sizes(db_path: &Path) -> (u64, u64) {
     (db_bytes, wal_bytes)
 }
 
-fn setup_workspace(seed_rows: i64) -> Result<(tempfile::TempDir, PathBuf, InstanceLock, Vault)> {
+fn setup_workspace(
+    seed_rows: i64,
+) -> Result<(tempfile::TempDir, PathBuf, PathBuf, InstanceLock, Vault)> {
     let dir = tempfile::tempdir()?;
     let lock_path = dir.path().join("instance.lock");
     let lock = InstanceLock::acquire(&lock_path)?;
-    let db_path = dir.path().join("main.db");
+    let data_dir = dir.path().join("data");
+    fs::create_dir(&data_dir)?;
+    let db_path = data_dir.join("main.db");
     let mut conn = open(&db_path)?;
     let mut vault = Vault::default();
     vault.setup(&conn, PIN)?;
     seed(&mut conn, seed_rows, &mut vault)?;
     vault.lock();
     drop(conn);
-    Ok((dir, db_path, lock, vault))
+    Ok((dir, data_dir, db_path, lock, vault))
 }
 
 struct BackupActiveGuard {
@@ -671,20 +672,16 @@ struct FinishArgs<'a> {
 
 fn finish_mode_report(args: FinishArgs<'_>) -> Result<ModeReport> {
     let verify_conn = open_readonly(args.db_path)?;
-    let (
-        lost_writes,
-        final_text_verified,
-        fts_consistent,
-        integrity_ok,
-        backup_restore_verified,
-        residue_ok,
-    ) = verify_final_state(
-        &verify_conn,
-        args.expected_final,
-        args.latest_snapshot,
-        args.dir,
-    )?;
+    let (lost_writes, final_text_verified, fts_consistent, integrity_ok, backup_restore_verified) =
+        verify_final_state(
+            &verify_conn,
+            args.expected_final,
+            args.latest_snapshot,
+            args.dir,
+        )?;
     drop(verify_conn);
+    residue(args.dir)?;
+    let residue_ok = true;
     let (db_bytes, wal_bytes) = file_sizes(args.db_path);
     let rss_end_bytes = rss_bytes()?;
     let throughput_ops_s = safe_ratio(
@@ -736,7 +733,7 @@ fn finish_mode_report(args: FinishArgs<'_>) -> Result<ModeReport> {
 
 fn run_serial_mode(spec: ModeSpec, config: &StressConfig) -> Result<ModeReport> {
     let rss_start = rss_bytes()?;
-    let (dir, db_path, lock, mut vault) = setup_workspace(config.seed_rows)?;
+    let (_dir, data_dir, db_path, lock, mut vault) = setup_workspace(config.seed_rows)?;
     let instance_lock_verified = matches!(
         InstanceLock::try_acquire(lock.path())?,
         LockAttempt::Contended
@@ -847,9 +844,7 @@ fn run_serial_mode(spec: ModeSpec, config: &StressConfig) -> Result<ModeReport> 
         }
 
         if iter % backup_every == 0 || iter + 1 == config.iterations {
-            let snap_path = dir
-                .path()
-                .join(format!("snap_{}_{backup_seq}.db", spec.name));
+            let snap_path = data_dir.join(format!("snap_{}_{backup_seq}.db", spec.name));
             backup_seq += 1;
             let us = run_backup(&conn, &snap_path, spec.backup)?;
             counters.backup_samples_us.push(us);
@@ -893,7 +888,7 @@ fn run_serial_mode(spec: ModeSpec, config: &StressConfig) -> Result<ModeReport> 
         rss_start_bytes: rss_start,
         instance_lock_verified,
         db_path: &db_path,
-        dir: dir.path(),
+        dir: &data_dir,
         expected_final: &expected_final,
         latest_snapshot: latest_snapshot.as_deref(),
         counters,
@@ -1150,7 +1145,7 @@ fn drain_backup_slot(
 
 fn run_actor_mode(spec: ModeSpec, config: &StressConfig) -> Result<ModeReport> {
     let rss_start = rss_bytes()?;
-    let (dir, db_path, lock, vault_initial) = setup_workspace(config.seed_rows)?;
+    let (_dir, data_dir, db_path, lock, vault_initial) = setup_workspace(config.seed_rows)?;
     let instance_lock_verified = matches!(
         InstanceLock::try_acquire(lock.path())?,
         LockAttempt::Contended
@@ -1189,9 +1184,7 @@ fn run_actor_mode(spec: ModeSpec, config: &StressConfig) -> Result<ModeReport> {
         // Trigger backup concurrently so saves overlap with whole vs incremental copying.
         if iter % backup_every == 0 || iter + 1 == config.iterations {
             drain_backup_slot(&mut pending_backup, &mut latest_snapshot, &mut counters)?;
-            let snap_path = dir
-                .path()
-                .join(format!("snap_{}_{backup_seq}.db", spec.name));
+            let snap_path = data_dir.join(format!("snap_{}_{backup_seq}.db", spec.name));
             backup_seq += 1;
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             backup_tx
@@ -1425,7 +1418,7 @@ fn run_actor_mode(spec: ModeSpec, config: &StressConfig) -> Result<ModeReport> {
         rss_start_bytes: rss_start,
         instance_lock_verified,
         db_path: &db_path,
-        dir: dir.path(),
+        dir: &data_dir,
         expected_final: &expected_final,
         latest_snapshot: latest_snapshot.as_deref(),
         counters,

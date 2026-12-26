@@ -157,7 +157,9 @@ fn child_crash_worker() -> Result<()> {
 #[test]
 fn kill_before_commit_rolls_back_and_releases_lock() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let db_path = dir.path().join("main.db");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir(&data_dir)?;
+    let db_path = data_dir.join("main.db");
     let lock_path = dir.path().join("instance.lock");
     setup_db(&db_path, "baselineBeforeCrash")?;
 
@@ -189,7 +191,7 @@ fn kill_before_commit_rolls_back_and_releases_lock() -> Result<()> {
     assert!(v.find(&c, vault::MARKER)?.is_empty());
     v.lock();
     drop(c);
-    residue(dir.path())?;
+    residue(&data_dir)?;
     lock.release()?;
     Ok(())
 }
@@ -197,7 +199,9 @@ fn kill_before_commit_rolls_back_and_releases_lock() -> Result<()> {
 #[test]
 fn kill_after_commit_preserves_data_and_releases_lock() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let db_path = dir.path().join("main.db");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir(&data_dir)?;
+    let db_path = data_dir.join("main.db");
     let lock_path = dir.path().join("instance.lock");
     setup_db(&db_path, "baselineBeforeCommit")?;
 
@@ -223,9 +227,9 @@ fn kill_after_commit_preserves_data_and_releases_lock() -> Result<()> {
     assert_eq!(search::find(&c, "committedInsertToken")?.len(), 1);
 
     // Incremental snapshot of the recovered DB restores cleanly with search parity.
-    let snap = dir.path().join("recovered.db");
+    let snap = data_dir.join("recovered.db");
     transfer::incremental(&c, &snap)?;
-    let mut restored = open(&dir.path().join("restored.db"))?;
+    let mut restored = open(&data_dir.join("restored.db"))?;
     transfer::restore(&snap, &mut restored)?;
     integrity(&restored)?;
     assert_eq!(search::find(&restored, "committedAfterCrashToken")?, [1]);
@@ -238,7 +242,7 @@ fn kill_after_commit_preserves_data_and_releases_lock() -> Result<()> {
     v.lock();
     drop(restored);
     drop(c);
-    residue(dir.path())?;
+    residue(&data_dir)?;
     lock.release()?;
     Ok(())
 }
@@ -310,5 +314,52 @@ fn short_mixed_stress_run_passes_all_invariants() -> Result<()> {
     let json = serde_json::to_string(&report)?;
     assert!(json.contains("serial_eager_whole"));
     assert!(json.contains("actor_eager_incremental"));
+    Ok(())
+}
+
+#[test]
+fn residue_detects_planted_markers_with_lock_held() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let lock_path = dir.path().join("instance.lock");
+    let lock = InstanceLock::acquire(&lock_path)?;
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir(&data_dir)?;
+    let db_path = data_dir.join("main.db");
+    setup_db(&db_path, "cleanBaseline")?;
+    let snap_path = data_dir.join("snapshot.db");
+    let c = open(&db_path)?;
+    transfer::incremental(&c, &snap_path)?;
+    drop(c);
+
+    // Clean DB, WAL (if present), and snapshot pass while lock stays held outside data_dir.
+    residue(&data_dir)?;
+
+    let wal_planted = data_dir.join("planted.db-wal");
+    std::fs::write(&wal_planted, vault::MARKER.as_bytes())?;
+    let err = residue(&data_dir)
+        .err()
+        .ok_or("expected residue to detect marker in WAL file")?;
+    assert!(err.to_string().contains("secret residue"), "got: {err}");
+    std::fs::remove_file(&wal_planted)?;
+    residue(&data_dir)?;
+
+    let snap_planted = data_dir.join("planted_snap.db");
+    std::fs::write(&snap_planted, vault::LABEL.as_bytes())?;
+    let err = residue(&data_dir)
+        .err()
+        .ok_or("expected residue to detect label in snapshot file")?;
+    assert!(err.to_string().contains("secret residue"), "got: {err}");
+    std::fs::remove_file(&snap_planted)?;
+    residue(&data_dir)?;
+
+    let mut db_file = std::fs::OpenOptions::new().append(true).open(&db_path)?;
+    db_file.write_all(vault::MARKER.as_bytes())?;
+    drop(db_file);
+    let err = residue(&data_dir)
+        .err()
+        .ok_or("expected residue to detect marker in DB file")?;
+    assert!(err.to_string().contains("secret residue"), "got: {err}");
+
+    lock.release()?;
     Ok(())
 }
