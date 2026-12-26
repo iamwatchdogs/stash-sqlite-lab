@@ -1,6 +1,7 @@
 use crate::{PAGE, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use zeroize::Zeroizing;
 
 const MATCHES: &str = "SELECT i.id,i.updated,terms.heading FROM terms
@@ -80,6 +81,50 @@ pub fn score(primary: &str, secondary: &str, q: &str) -> Option<i64> {
     Some(hits)
 }
 
+fn heading_hits(words: &[String], heading: &str) -> usize {
+    words
+        .iter()
+        .filter(|w| {
+            heading
+                .split_whitespace()
+                .any(|s| s.starts_with(w.as_str()))
+        })
+        .count()
+}
+
+/// Recreate an empty `terms` FTS table with prefix indexes 2, 3, and 4 when `variant == "prefix"`.
+/// All other variants are a no-op.
+pub fn configure(c: &Connection, variant: &str) -> Result<()> {
+    if variant != "prefix" {
+        return Ok(());
+    }
+    c.execute_batch("SAVEPOINT configure_terms_prefix;")?;
+    let result = (|| -> Result<()> {
+        let populated: bool =
+            c.query_row("SELECT EXISTS(SELECT 1 FROM terms)", [], |r| r.get(0))?;
+        if populated {
+            return Err("cannot reconfigure non-empty terms table".into());
+        }
+        c.execute_batch(
+            "DROP TABLE terms;
+             CREATE VIRTUAL TABLE terms USING fts5(heading, detail, tokenize='ascii', prefix='2 3 4');",
+        )?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            c.execute_batch("RELEASE SAVEPOINT configure_terms_prefix;")?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = c.execute_batch(
+                "ROLLBACK TO SAVEPOINT configure_terms_prefix; RELEASE SAVEPOINT configure_terms_prefix;",
+            );
+            Err(err)
+        }
+    }
+}
+
 pub fn find(c: &Connection, q: &str) -> Result<Vec<i64>> {
     if q.trim().is_empty() {
         return Ok(c
@@ -96,14 +141,7 @@ pub fn find(c: &Connection, q: &str) -> Result<Vec<i64>> {
     let mut ranked = Vec::new();
     while let Some(row) = rows.next()? {
         let heading: String = row.get(2)?;
-        let hits = words
-            .iter()
-            .filter(|w| {
-                heading
-                    .split_whitespace()
-                    .any(|s| s.starts_with(w.as_str()))
-            })
-            .count();
+        let hits = heading_hits(&words, &heading);
         ranked.push((
             Reverse(hits),
             Reverse(row.get::<_, i64>(1)?),
@@ -114,6 +152,55 @@ pub fn find(c: &Connection, q: &str) -> Result<Vec<i64>> {
     Ok(ranked
         .into_iter()
         .take(usize::try_from(PAGE)?)
+        .map(|(_, _, id)| id)
+        .collect())
+}
+
+/// Same ranking semantics as `find`, maintaining a bounded top-`PAGE` max-heap.
+pub fn bounded(c: &Connection, q: &str) -> Result<Vec<i64>> {
+    if q.trim().is_empty() {
+        return Ok(c
+            .prepare(RECENT)?
+            .query_map([PAGE], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?);
+    }
+    let words = tokens(q);
+    if words.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit = usize::try_from(PAGE)?;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let max_hits = words.len();
+    let mut stmt = c.prepare(MATCHES)?;
+    let mut rows = stmt.query([expression(&words)])?;
+    // BinaryHeap is a max-heap, so the root holds the worst entry under (Reverse(hits), Reverse(updated), id).
+    let mut heap: BinaryHeap<(Reverse<usize>, Reverse<i64>, i64)> =
+        BinaryHeap::with_capacity(limit);
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let updated: i64 = row.get(1)?;
+        if heap.len() == limit
+            && let Some(&(Reverse(worst_hits), worst_updated, worst_id)) = heap.peek()
+            && worst_hits == max_hits
+            && (Reverse(updated), id) >= (worst_updated, worst_id)
+        {
+            continue;
+        }
+        let heading = row.get_ref(2)?.as_str()?;
+        let candidate = (Reverse(heading_hits(&words, heading)), Reverse(updated), id);
+        if heap.len() < limit {
+            heap.push(candidate);
+        } else if let Some(mut worst) = heap.peek_mut()
+            && candidate < *worst
+        {
+            *worst = candidate;
+        }
+    }
+    Ok(heap
+        .into_sorted_vec()
+        .into_iter()
         .map(|(_, _, id)| id)
         .collect())
 }
@@ -162,6 +249,232 @@ mod tests {
                 .get::<_, i64>(0))?,
             0
         );
+        Ok(())
+    }
+
+    fn terms_sql(c: &Connection) -> Result<String> {
+        Ok(c.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='terms'",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    #[test]
+    fn configure_prefix_recreates_only_empty_terms_table() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY,title,tags,description,language,body,updated,deleted);",
+        )?;
+        c.execute_batch(include_str!("../sql/search.sql"))?;
+
+        for variant in ["", "baseline", "bounded", "other"] {
+            configure(&c, variant)?;
+            assert!(!terms_sql(&c)?.contains("prefix="));
+        }
+
+        configure(&c, "prefix")?;
+        let sql = terms_sql(&c)?;
+        assert!(sql.contains("prefix='2 3 4'"), "unexpected sql: {sql}");
+
+        // Idempotent while empty.
+        configure(&c, "prefix")?;
+        assert!(terms_sql(&c)?.contains("prefix='2 3 4'"));
+
+        // Non-empty terms must refuse reconfiguration without losing rows.
+        c.execute(
+            "INSERT INTO items VALUES(1,'readFile2','db','','Rust','body',10,NULL)",
+            [],
+        )?;
+        index(&c, 1)?;
+        assert!(configure(&c, "prefix").is_err());
+        assert_eq!(find(&c, "read")?, [1]);
+        configure(&c, "baseline")?;
+        assert_eq!(find(&c, "read")?, [1]);
+        Ok(())
+    }
+
+    fn populate_parity_fixture(c: &Connection) -> Result<()> {
+        c.execute_batch(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY,title,tags,description,language,body,updated,deleted);",
+        )?;
+        c.execute_batch(include_str!("../sql/search.sql"))?;
+        Ok(())
+    }
+
+    fn seed_parity_rows(c: &Connection) -> Result<()> {
+        let mut insert = c.prepare("INSERT INTO items VALUES(?,?,?,?,?,?,?,?)")?;
+        // Over PAGE (50) matching rows with heading/detail variation, ties, Unicode, identifiers, and punctuation.
+        for id in 1..=90i64 {
+            let (title, tags, desc, lang, body, updated, deleted) = match id % 6 {
+                0 => (
+                    "Café readFile2",
+                    "db naïve",
+                    "C++ %_* (a+b)",
+                    "Rust",
+                    "read_file2 HTTPServerV2 日本語 über Straße",
+                    100 + (id / 12),
+                    None,
+                ),
+                1 => (
+                    "other",
+                    "group",
+                    "café résumé",
+                    "Rust",
+                    "readFile2 foo_bar a1b2c3 αβγδ",
+                    150 + (id / 12),
+                    None,
+                ),
+                2 => (
+                    "read_file2 note",
+                    "rust db",
+                    "quote \"x\"* OR AND NOT NEAR",
+                    "Markdown",
+                    "東京 readFile2 col:bar ^prefix",
+                    100 + (id / 12),
+                    None,
+                ),
+                3 => (
+                    "HTTPServerV2",
+                    "api",
+                    "getURLPath9",
+                    "Rust",
+                    "camelCase snake_case file db café",
+                    120, // Deliberate wide tie block on updated=120
+                    None,
+                ),
+                4 => (
+                    "readFile2",
+                    "db",
+                    "desc",
+                    "Rust",
+                    "café extra",
+                    120, // Deliberate tie with id%6==3 rows
+                    None,
+                ),
+                _ => (
+                    "readFile2 stale",
+                    "db",
+                    "deleted row",
+                    "Rust",
+                    "café 日本語",
+                    999,
+                    Some(500),
+                ),
+            };
+            insert.execute(params![id, title, tags, desc, lang, body, updated, deleted])?;
+            index(c, id)?;
+        }
+        drop(insert);
+
+        // Truly stale orphan row in terms whose backing item was hard-deleted without calling index().
+        c.execute(
+            "INSERT INTO items VALUES(1000,'readFile2 orphan','db','','Rust','café',9999,NULL)",
+            [],
+        )?;
+        index(c, 1000)?;
+        c.execute("DELETE FROM items WHERE id=1000", [])?;
+
+        // Updated row: old token must no longer match after re-indexing.
+        c.execute(
+            "INSERT INTO items VALUES(1001,'uniqueBefore','db','','Rust','body',5000,NULL)",
+            [],
+        )?;
+        index(c, 1001)?;
+        c.execute("UPDATE items SET title='uniqueAfter' WHERE id=1001", [])?;
+        index(c, 1001)?;
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_and_bounded_match_baseline_across_edge_cases() -> Result<()> {
+        let base = Connection::open_in_memory()?;
+        populate_parity_fixture(&base)?;
+        seed_parity_rows(&base)?;
+
+        let pref = Connection::open_in_memory()?;
+        populate_parity_fixture(&pref)?;
+        configure(&pref, "prefix")?;
+        seed_parity_rows(&pref)?;
+
+        let queries = [
+            "",
+            "   ",
+            "\t\n",
+            "r",
+            "re",
+            "rea",
+            "read",
+            "readf",
+            "readfi",
+            "file",
+            "file db",
+            "file file",
+            "2 RUST",
+            "http server v2",
+            "get url 9",
+            "a1 b2 c3",
+            "ca",
+            "caf",
+            "café",
+            "CAFÉ",
+            "naï",
+            "rés",
+            "日本",
+            "東京",
+            "üb",
+            "straß",
+            "αβ",
+            "\"file\" *",
+            "file OR missing",
+            "file AND db",
+            "NOT file",
+            "NEAR file",
+            "col:bar",
+            "^pref",
+            "(a+b)",
+            "C++",
+            "foo\0bar",
+            "***",
+            "---",
+            "\"\"\"",
+            "()",
+            "' ; DROP TABLE items; --",
+            "uniqueBefore",
+            "uniqueAfter",
+            "orphan",
+        ];
+
+        for q in queries {
+            let expected = find(&base, q)?;
+            assert_eq!(
+                bounded(&base, q)?,
+                expected,
+                "bounded base mismatch for {q:?}"
+            );
+            assert_eq!(find(&pref, q)?, expected, "prefix find mismatch for {q:?}");
+            assert_eq!(
+                bounded(&pref, q)?,
+                expected,
+                "prefix bounded mismatch for {q:?}"
+            );
+            assert!(expected.len() <= usize::try_from(PAGE)?);
+            assert!(!expected.contains(&1000), "orphan row leaked for {q:?}");
+        }
+
+        // Verify stale/soft-deleted rows and replaced token never appear.
+        assert!(find(&base, "stale")?.is_empty());
+        assert!(bounded(&pref, "stale")?.is_empty());
+        assert!(find(&base, "uniqueBefore")?.is_empty());
+        assert_eq!(bounded(&pref, "uniqueAfter")?, [1001]);
+
+        // Verify exact tie-breaking (hits DESC, updated DESC, id ASC).
+        let tied = bounded(&pref, "readFile2 db")?;
+        assert!(tied.len() >= 10);
+        assert_eq!(tied, find(&base, "readFile2 db")?);
+        assert_eq!(tied[0], 4);
+        assert_eq!(tied[1], 10);
+        assert_eq!(tied[2], 16);
         Ok(())
     }
 }
