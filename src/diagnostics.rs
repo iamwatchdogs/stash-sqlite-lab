@@ -8,13 +8,19 @@ use rusqlite::{
     Connection, Params, StatementStatus, params,
     trace::{TraceEvent, TraceEventCodes},
 };
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
-    path::Path,
+    env,
+    ffi::OsStr,
+    fs,
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Instant,
 };
+use tempfile::NamedTempFile;
 
 pub const DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
 pub const MAX_TRACE_EVENTS: usize = 128;
@@ -82,6 +88,112 @@ struct TraceTotals {
     by_op: BTreeMap<&'static str, OpAggregate>,
 }
 
+#[derive(Debug, Serialize)]
+struct TraceEventRecord<'a> {
+    seq: usize,
+    phase: &'static str,
+    op: &'static str,
+    sql_template: &'a str,
+    duration_ns: u64,
+    duration_us: f64,
+    vm_step: i32,
+    fullscan_step: i32,
+    sort: i32,
+    auto_index: i32,
+    reprepare: i32,
+    run_count: i32,
+    filter_hit: i32,
+    filter_miss: i32,
+    mem_used_bytes: i32,
+}
+
+#[derive(Debug)]
+struct TraceJsonlSink {
+    writer: Option<BufWriter<NamedTempFile>>,
+    relative_path: String,
+    events_written: usize,
+    error: Option<String>,
+}
+
+impl TraceJsonlSink {
+    fn create(results_dir: &Path, variant: Variant, n: i64) -> Result<Self> {
+        let traces_dir = results_dir.join("traces");
+        fs::create_dir_all(&traces_dir)?;
+        let prefix = format!("{}-n{n}-", variant.as_str());
+        let temp = tempfile::Builder::new()
+            .prefix(&prefix)
+            .suffix(".jsonl")
+            .tempfile_in(&traces_dir)?;
+        let file_name = temp
+            .path()
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or("diagnostic trace filename is not valid UTF-8")?;
+        let relative_path = format!("traces/{file_name}");
+        Ok(Self {
+            writer: Some(BufWriter::new(temp)),
+            relative_path,
+            events_written: 0,
+            error: None,
+        })
+    }
+
+    fn write_event(&mut self, record: &TraceEventRecord<'_>) {
+        if self.error.is_some() {
+            return;
+        }
+        let Some(writer) = self.writer.as_mut() else {
+            self.error = Some("diagnostic trace writer already finalized".to_owned());
+            return;
+        };
+        let result = (|| -> std::result::Result<(), String> {
+            serde_json::to_writer(&mut *writer, record).map_err(|e| e.to_string())?;
+            writer.write_all(b"\n").map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.events_written += 1;
+            }
+            Err(err) => {
+                self.error = Some(format!("failed writing diagnostic trace JSONL: {err}"));
+            }
+        }
+    }
+
+    fn abort(&mut self) {
+        let _ = self.writer.take();
+    }
+
+    fn finish(&mut self, expected_events: usize) -> Result<(String, usize)> {
+        if let Some(err) = self.error.take() {
+            self.abort();
+            return Err(err.into());
+        }
+        if self.events_written != expected_events {
+            self.abort();
+            return Err(format!(
+                "diagnostic trace JSONL event count mismatch: wrote {}, expected {expected_events}",
+                self.events_written
+            )
+            .into());
+        }
+        let mut writer = self
+            .writer
+            .take()
+            .ok_or("diagnostic trace writer already finalized")?;
+        writer.flush()?;
+        let temp = writer
+            .into_inner()
+            .map_err(|e| format!("failed flushing diagnostic trace JSONL: {}", e.error()))?;
+        let (file, _path) = temp
+            .keep()
+            .map_err(|e| format!("failed persisting diagnostic trace JSONL: {}", e.error))?;
+        drop(file);
+        Ok((self.relative_path.clone(), self.events_written))
+    }
+}
+
 #[derive(Debug)]
 struct TraceCollector {
     current_phase: &'static str,
@@ -91,10 +203,12 @@ struct TraceCollector {
     phase_other_captured: usize,
     phase_profile_us: f64,
     events: Vec<Value>,
+    stream: Option<TraceJsonlSink>,
+    capture_error: Option<String>,
 }
 
 impl TraceCollector {
-    fn new(max_events: usize) -> Self {
+    fn new(max_events: usize, stream: Option<TraceJsonlSink>) -> Self {
         Self {
             current_phase: "idle",
             max_events,
@@ -103,7 +217,22 @@ impl TraceCollector {
             phase_other_captured: 0,
             phase_profile_us: 0.0,
             events: Vec::new(),
+            stream,
+            capture_error: None,
         }
+    }
+
+    fn abort_stream(&mut self) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.abort();
+        }
+    }
+
+    fn finish_stream(&mut self) -> Result<Option<(String, usize)>> {
+        let Some(stream) = self.stream.as_mut() else {
+            return Ok(None);
+        };
+        Ok(Some(stream.finish(self.totals.total_events)?))
     }
 
     fn begin_phase(&mut self, phase: &'static str) {
@@ -164,29 +293,50 @@ impl TraceCollector {
         self.phase_events += 1;
         self.phase_profile_us += duration_us;
 
+        let should_stream = self.stream.is_some();
         let can_capture_op =
             op != "other" || self.phase_other_captured < MAX_OTHER_EVENTS_PER_PHASE;
-        if self.events.len() < self.max_events && can_capture_op {
-            if op == "other" {
-                self.phase_other_captured += 1;
+        let should_capture = self.events.len() < self.max_events && can_capture_op;
+
+        if should_stream || should_capture {
+            let record = TraceEventRecord {
+                seq,
+                phase: self.current_phase,
+                op,
+                sql_template: &sql_template,
+                duration_ns,
+                duration_us,
+                vm_step,
+                fullscan_step,
+                sort,
+                auto_index,
+                reprepare,
+                run_count,
+                filter_hit,
+                filter_miss,
+                mem_used_bytes,
+            };
+            if let Some(stream) = self.stream.as_mut() {
+                stream.write_event(&record);
             }
-            self.events.push(json!({
-                "seq": seq,
-                "phase": self.current_phase,
-                "op": op,
-                "sql_template": sql_template,
-                "duration_ns": duration_ns,
-                "duration_us": duration_us,
-                "vm_step": vm_step,
-                "fullscan_step": fullscan_step,
-                "sort": sort,
-                "auto_index": auto_index,
-                "reprepare": reprepare,
-                "run_count": run_count,
-                "filter_hit": filter_hit,
-                "filter_miss": filter_miss,
-                "mem_used_bytes": mem_used_bytes,
-            }));
+            if should_capture {
+                match serde_json::to_value(&record) {
+                    Ok(value) => {
+                        if op == "other" {
+                            self.phase_other_captured += 1;
+                        }
+                        self.events.push(value);
+                    }
+                    Err(err) => {
+                        if self.capture_error.is_none() {
+                            self.capture_error =
+                                Some(format!("failed serializing trace excerpt event: {err}"));
+                        }
+                    }
+                }
+            } else {
+                self.totals.truncated = true;
+            }
         } else {
             self.totals.truncated = true;
         }
@@ -485,16 +635,34 @@ fn run_traced_phase<T>(
     }))
 }
 
+fn results_dir_from_os(value: Option<&OsStr>) -> Option<PathBuf> {
+    value.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
 /// Run an independent, post-measurement diagnostic session on a fresh synthetic database.
 ///
 /// Tracing uses only `rusqlite::Connection::trace_v2` with `SQLITE_TRACE_PROFILE` and
 /// records unexpanded, literal-redacted SQL templates alongside per-statement status counters
-/// and timings. No vault unlock/find operations or secret values are traced or emitted.
+/// and timings. When `RESULTS_DIR` is set and non-empty, every profile event (including
+/// `"other"`) is also streamed to a uniquely named JSONL file under `RESULTS_DIR/traces/`.
+/// No vault unlock/find operations or secret values are traced or emitted.
 pub fn run_post_measurement(n: i64, variant: Variant) -> Result<Value> {
-    run_post_measurement_with_cap(n, variant, MAX_TRACE_EVENTS)
+    let raw_results_dir = env::var_os("RESULTS_DIR");
+    let results_dir = results_dir_from_os(raw_results_dir.as_deref());
+    run_post_measurement_with_options(n, variant, MAX_TRACE_EVENTS, results_dir.as_deref())
 }
 
+#[cfg(test)]
 fn run_post_measurement_with_cap(n: i64, variant: Variant, max_events: usize) -> Result<Value> {
+    run_post_measurement_with_options(n, variant, max_events, None)
+}
+
+fn run_post_measurement_with_options(
+    n: i64,
+    variant: Variant,
+    max_events: usize,
+    results_dir: Option<&Path>,
+) -> Result<Value> {
     if n < 0 {
         return Err("invalid diagnostic row count".into());
     }
@@ -524,7 +692,11 @@ fn run_post_measurement_with_cap(n: i64, variant: Variant, max_events: usize) ->
     let total_changes_before = c.total_changes();
 
     let offset = n / 2;
-    let collector = Arc::new(Mutex::new(TraceCollector::new(max_events)));
+    let stream = match results_dir {
+        Some(dir) => Some(TraceJsonlSink::create(dir, variant, n)?),
+        None => None,
+    };
+    let collector = Arc::new(Mutex::new(TraceCollector::new(max_events, stream)));
     let callback_collector = Arc::clone(&collector);
     c.trace_v2(
         TraceEventCodes::SQLITE_TRACE_PROFILE,
@@ -621,17 +793,39 @@ fn run_post_measurement_with_cap(n: i64, variant: Variant, max_events: usize) ->
 
     // Always detach trace callback before post-trace checks or returning errors.
     let detach_result = c.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>);
-    workload_result?;
-    detach_result?;
+    if let Err(err) = workload_result {
+        if let Ok(mut guard) = lock_collector(&collector) {
+            guard.abort_stream();
+        }
+        return Err(err);
+    }
+    if let Err(err) = detach_result {
+        if let Ok(mut guard) = lock_collector(&collector) {
+            guard.abort_stream();
+        }
+        return Err(err.into());
+    }
 
     let total_changes_after = c.total_changes();
     let changes_after_last = c.changes();
     let storage_after = read_storage_snapshot(&c, &path)?;
 
-    integrity(&c)?;
-    residue(dir.path())?;
+    if let Err(err) = integrity(&c).and_then(|()| residue(dir.path())) {
+        if let Ok(mut guard) = lock_collector(&collector) {
+            guard.abort_stream();
+        }
+        return Err(err);
+    }
 
-    let guard = lock_collector(&collector)?;
+    let mut guard = lock_collector(&collector)?;
+    if let Some(err) = guard.capture_error.take() {
+        guard.abort_stream();
+        return Err(err.into());
+    }
+    let (full_trace_path, full_trace_events) = match guard.finish_stream()? {
+        Some((rel_path, count)) => (Value::String(rel_path), json!(count)),
+        None => (Value::Null, Value::Null),
+    };
     let trace_json = json!({
         "mode": "rusqlite::trace_v2(SQLITE_TRACE_PROFILE)",
         "expanded_sql_captured": false,
@@ -640,6 +834,8 @@ fn run_post_measurement_with_cap(n: i64, variant: Variant, max_events: usize) ->
         "total_events": guard.totals.total_events,
         "captured_events": guard.events.len(),
         "truncated": guard.totals.truncated,
+        "full_trace_path": full_trace_path,
+        "full_trace_events": full_trace_events,
         "summary": guard.summary_json(),
         "phases": phases,
         "events": guard.events,
@@ -868,8 +1064,148 @@ mod tests {
         assert_eq!(trace["max_events"], 3);
         assert_eq!(trace["captured_events"], 3);
         assert_eq!(trace["truncated"], true);
+        assert_eq!(trace["full_trace_path"], Value::Null);
+        assert_eq!(trace["full_trace_events"], Value::Null);
         assert!(trace["total_events"].as_u64().is_some_and(|c| c > 3));
         assert_eq!(trace["events"].as_array().map(Vec::len), Some(3));
+        Ok(())
+    }
+
+    #[test]
+    fn results_dir_from_os_ignores_absent_and_empty() {
+        assert_eq!(results_dir_from_os(None), None);
+        assert_eq!(results_dir_from_os(Some(OsStr::new(""))), None);
+        assert_eq!(
+            results_dir_from_os(Some(OsStr::new("results"))),
+            Some(PathBuf::from("results"))
+        );
+    }
+
+    #[test]
+    fn run_post_measurement_streams_complete_redacted_jsonl_trace() -> Result<()> {
+        let results_dir = tempfile::tempdir()?;
+        for &variant in Variant::ALL {
+            let diag = run_post_measurement_with_options(40, variant, 3, Some(results_dir.path()))?;
+            let trace = &diag["trace"];
+            let total_events = trace["total_events"]
+                .as_u64()
+                .ok_or("missing total_events")?;
+            assert_eq!(trace["captured_events"], 3);
+            assert_eq!(trace["truncated"], true);
+            assert_eq!(trace["full_trace_events"], total_events);
+
+            let rel_path = trace["full_trace_path"]
+                .as_str()
+                .ok_or("missing full_trace_path")?;
+            assert!(rel_path.starts_with("traces/"));
+            assert!(rel_path.ends_with(".jsonl"));
+            assert!(rel_path.contains(variant.as_str()));
+            assert!(rel_path.contains("-n40-"));
+            assert!(!Path::new(rel_path).is_absolute());
+
+            let full_path = results_dir.path().join(rel_path);
+            let contents = fs::read_to_string(&full_path)?;
+            for forbidden in [
+                vault::MARKER,
+                vault::LABEL,
+                DIAGNOSTIC_PIN,
+                DIAGNOSTIC_BODY,
+                "rareNeed",
+            ] {
+                assert!(
+                    !contents.contains(forbidden),
+                    "forbidden string leaked into JSONL trace for {variant:?}: {forbidden}"
+                );
+            }
+
+            let lines: Vec<&str> = contents.lines().collect();
+            assert_eq!(u64::try_from(lines.len())?, total_events);
+            let mut by_op_counts: BTreeMap<String, u64> = BTreeMap::new();
+            for (expected_seq, line) in lines.iter().enumerate() {
+                let ev: Value = serde_json::from_str(line)?;
+                assert_eq!(ev["seq"], expected_seq);
+                assert!(ev["phase"].as_str().is_some());
+                let op = ev["op"].as_str().ok_or("missing op in JSONL event")?;
+                *by_op_counts.entry(op.to_owned()).or_default() += 1;
+                assert!(ev["sql_template"].as_str().is_some());
+                assert!(ev["duration_ns"].as_u64().is_some());
+                assert!(ev["duration_us"].as_f64().is_some());
+                assert!(ev["vm_step"].as_i64().is_some());
+            }
+
+            let summary_by_op = trace["summary"]["by_op"]
+                .as_object()
+                .ok_or("missing summary.by_op")?;
+            for (op, stats) in summary_by_op {
+                let expected = stats["count"].as_u64().ok_or("missing op count")?;
+                assert_eq!(
+                    by_op_counts.get(op).copied().unwrap_or(0),
+                    expected,
+                    "JSONL count mismatch for op {op} in {variant:?}"
+                );
+            }
+            let summary_total: u64 = summary_by_op
+                .values()
+                .map(|s| s["count"].as_u64().unwrap_or(0))
+                .sum();
+            assert_eq!(summary_total, total_events);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn run_post_measurement_creates_unique_trace_files_per_run() -> Result<()> {
+        let results_dir = tempfile::tempdir()?;
+        let first = run_post_measurement_with_options(
+            16,
+            Variant::Baseline,
+            MAX_TRACE_EVENTS,
+            Some(results_dir.path()),
+        )?;
+        let second = run_post_measurement_with_options(
+            16,
+            Variant::Baseline,
+            MAX_TRACE_EVENTS,
+            Some(results_dir.path()),
+        )?;
+        let first_path = first["trace"]["full_trace_path"]
+            .as_str()
+            .ok_or("missing first full_trace_path")?;
+        let second_path = second["trace"]["full_trace_path"]
+            .as_str()
+            .ok_or("missing second full_trace_path")?;
+        assert_ne!(first_path, second_path);
+        assert!(results_dir.path().join(first_path).exists());
+        assert!(results_dir.path().join(second_path).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn trace_jsonl_sink_propagates_error_without_persisting_partial_file() -> Result<()> {
+        let results_dir = tempfile::tempdir()?;
+        let mut sink = TraceJsonlSink::create(results_dir.path(), Variant::Baseline, 8)?;
+        let rel_path = sink.relative_path.clone();
+        sink.error = Some("simulated write failure".to_owned());
+        let err = sink
+            .finish(0)
+            .err()
+            .ok_or("expected sink finish to propagate error")?;
+        assert!(err.to_string().contains("simulated write failure"));
+        assert!(!results_dir.path().join(rel_path).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn trace_jsonl_sink_rejects_count_mismatch_without_persisting() -> Result<()> {
+        let results_dir = tempfile::tempdir()?;
+        let mut sink = TraceJsonlSink::create(results_dir.path(), Variant::Baseline, 8)?;
+        let rel_path = sink.relative_path.clone();
+        let err = sink
+            .finish(1)
+            .err()
+            .ok_or("expected count mismatch error")?;
+        assert!(err.to_string().contains("count mismatch"));
+        assert!(!results_dir.path().join(rel_path).exists());
         Ok(())
     }
 }
