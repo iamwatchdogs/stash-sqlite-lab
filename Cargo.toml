@@ -1,0 +1,39 @@
+[package]
+name = "stash-sqlite-lab"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[profile.release]
+strip = true
+lto = "thin"
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled", "backup", "hooks", "functions"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+memory-stats = "1.2"
+argon2 = { version = "0.5", features = ["zeroize"] }
+chacha20poly1305 = "0.10"
+zeroize = { version = "1", features = ["derive"] }
+
+[lints.rust]
+missing_debug_implementations = "warn"
+unsafe_code = "warn"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "warn"
+fn_params_excessive_bools = "deny"
+large_futures = "warn"
+await_holding_lock = "deny"
+cast_lossless = "warn"
+cast_sign_loss = "warn"
+cast_possible_truncation = "warn"
+panic = "deny"
+expect_used = "deny"
+unwrap_used = "deny"
+allow_attributes_without_reason = "deny"
+undocumented_unsafe_blocks = "deny"
